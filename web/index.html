@@ -200,7 +200,12 @@
         </div>
       </div>
     </div>
-    <pre id="dres-payload"></pre>
+    <div class="dres-payload-head">
+      <label for="dres-payload">JSON gửi DRES <span id="dres-payload-edited" hidden>· đã sửa</span></label>
+      <button id="dres-payload-reset" type="button" hidden>Khôi phục JSON gốc</button>
+    </div>
+    <textarea id="dres-payload" rows="10" spellcheck="false" autocomplete="off" aria-describedby="dres-payload-hint"></textarea>
+    <p id="dres-payload-hint">Có thể sửa trực tiếp (ví dụ start/end, mediaItemName). Server kiểm tra JSON trước khi gửi; JSON sai sẽ không bị tính lượt.</p>
     <p id="dres-submit-status" role="status" aria-live="polite"></p>
     <div class="dres-actions">
       <button id="dres-confirm-submit" type="button">Xác nhận gửi bài thật</button>

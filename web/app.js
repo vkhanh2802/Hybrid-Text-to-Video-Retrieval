@@ -653,6 +653,9 @@ const dresDialog = document.querySelector("#dres-confirm-dialog");
 const dresConfirmButton = document.querySelector("#dres-confirm-submit");
 const dresCancelButton = document.querySelector("#dres-cancel-submit");
 const dresSubmitStatus = document.querySelector("#dres-submit-status");
+const dresPayloadEditor = document.querySelector("#dres-payload");
+const dresPayloadEdited = document.querySelector("#dres-payload-edited");
+const dresPayloadReset = document.querySelector("#dres-payload-reset");
 let dresConnected = false;
 let dresBusy = false;
 let dresSending = false;
@@ -973,7 +976,8 @@ function showDresPreview(preview) {
   const label = preview.submission_type === "text" ? "Đáp án chữ QA (nhập thủ công)"
     : `${selected.video_id} · IMG ${selected.image_number} · FRAME ${selected.frame_id} · ${selected.timestamp_seconds.toFixed(3)}s (${selected.timestamp_ms} ms)`;
   document.querySelector("#dres-selection").textContent = `${label} · Task: ${preview.run.task?.name || preview.run.task_id} · Run ${preview.evaluation_id}`;
-  document.querySelector("#dres-payload").textContent = JSON.stringify(preview.payload, null, 2);
+  dresPayloadEditor.value = JSON.stringify(preview.payload, null, 2);
+  markDresPayloadEdited();
   dresSubmitStatus.textContent = "Xác nhận có hiệu lực 60 giây. Bài chưa được gửi.";
   dresConfirmButton.disabled = false;
   dresCancelButton.textContent = "Hủy";
@@ -1055,8 +1059,45 @@ document.querySelector("#dres-qa-form").addEventListener("submit", async (event)
   }
 });
 
+// The confirm dialog's JSON is editable. Unchanged JSON submits the server's preview as before;
+// edited JSON is sent along and validated by the server before the one-use token is spent.
+function editedDresPayload(preview) {
+  const parsed = JSON.parse(dresPayloadEditor.value);
+  return JSON.stringify(parsed) === JSON.stringify(preview.payload) ? null : parsed;
+}
+
+function markDresPayloadEdited() {
+  let edited = false;
+  let valid = true;
+  try {
+    edited = dresPreview ? editedDresPayload(dresPreview) !== null : false;
+  } catch {
+    edited = true;
+    valid = false;
+  }
+  dresPayloadEdited.hidden = !edited;
+  dresPayloadReset.hidden = !edited;
+  dresPayloadEditor.setAttribute("aria-invalid", valid ? "false" : "true");
+}
+
+dresPayloadEditor.addEventListener("input", markDresPayloadEdited);
+dresPayloadReset.addEventListener("click", () => {
+  if (!dresPreview || dresSending) return;
+  dresPayloadEditor.value = JSON.stringify(dresPreview.payload, null, 2);
+  markDresPayloadEdited();
+  dresPayloadEditor.focus();
+});
+
 dresConfirmButton.addEventListener("click", async () => {
   if (dresSending || !dresPreview) return;
+  let edited;
+  try {
+    edited = editedDresPayload(dresPreview);
+  } catch {
+    dresSubmitStatus.textContent = "JSON không đúng cú pháp; sửa lại hoặc bấm Khôi phục JSON gốc. Bài chưa được gửi.";
+    dresPayloadEditor.focus();
+    return;
+  }
   dresSending = true;
   const preview = dresPreview;
   dresPreview = null;
@@ -1065,14 +1106,22 @@ dresConfirmButton.addEventListener("click", async () => {
   setDresControls(true);
   dresSubmitStatus.textContent = "Đang gửi một lần đến DRES. Không đóng trang hoặc bấm lại.";
   try {
-    const result = await dresApi("submit", { preview_id: preview.preview_id, confirmed: true });
-    const message = `DRES HTTP ${result.http_status} · ${result.accepted ? "Đã nhận bài" : "Không chấp nhận"} · ${result.pending ? "Đang chờ chấm" : (result.verdict || "Chưa có verdict")}. Được nhận không đồng nghĩa đáp án đúng.`;
+    const result = await dresApi("submit", { preview_id: preview.preview_id, confirmed: true, ...(edited ? { payload: edited } : {}) });
+    const message = `DRES HTTP ${result.http_status} · ${result.accepted ? "Đã nhận bài" : "Không chấp nhận"} · ${result.pending ? "Đang chờ chấm" : (result.verdict || "Chưa có verdict")}${result.edited ? " · JSON đã sửa" : ""}. Được nhận không đồng nghĩa đáp án đúng.`;
     dresSubmitStatus.textContent = message;
     setDresStatus(message, !result.accepted || result.verdict === "WRONG");
     const item = document.createElement("li");
     item.textContent = `${preview.submission_type === "text" ? "Đáp án QA" : `${preview.selection.video_id} @ ${preview.selection.timestamp_ms} ms`} — ${message}`;
     document.querySelector("#dres-history").prepend(item);
   } catch (error) {
+    if (error.status === 422 && error.message.startsWith("JSON đã sửa")) {
+      // Refused locally before the token was spent: keep the dialog usable to fix the JSON.
+      dresPreview = preview;
+      dresSubmitStatus.textContent = error.message;
+      dresConfirmButton.disabled = false;
+      dresPayloadEditor.focus();
+      return;
+    }
     // 400/412/422 = DRES explicitly refused (nothing recorded); only uncertain failures warn against resubmitting.
     dresSubmitStatus.textContent = [400, 412, 422].includes(error.status) ? error.message
       : `${error.message} Không tự gửi lại. Hãy kiểm tra trang DRES.`;

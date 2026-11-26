@@ -44,6 +44,7 @@ class DRESSubmitRequest(BaseModel):
     model_config = {"extra": "forbid"}
     preview_id: str = Field(min_length=16, max_length=128)
     confirmed: bool = Field(strict=True)
+    payload: dict | None = None  # user-edited answer JSON; validated against the preview's task
 
 
 class DRESTextAnswer(BaseModel):
@@ -187,7 +188,7 @@ def create_dres_router(groups_provider, connections=None, client_factory=DRESCli
         if body.confirmed is not True:
             raise HTTPException(status_code=422, detail="Cần xác nhận trước khi gửi bài")
         try:
-            return get_connection(request).submit_preview(body.preview_id, groups_provider())
+            return get_connection(request).submit_preview(body.preview_id, groups_provider(), edited_payload=body.payload)
         except (DRESError, ValueError, OSError) as exc:
             fail(exc)
 

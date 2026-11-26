@@ -335,6 +335,47 @@ def mapped_submission(video_id, image_number, frame_id, groups, mapping_dir=MAPP
     return result
 
 
+MAX_EDITED_ANSWERS = 10
+MAX_ANSWER_MS = 24 * 3600 * 1000
+
+
+def validated_edited_payload(payload, kind, task_id):
+    """User-edited submit JSON: same DRES v2 shape as the preview, current task only."""
+    def refuse(reason):
+        raise DRESError(f"JSON đã sửa không hợp lệ: {reason}. Bài chưa được gửi.", 422)
+
+    if not isinstance(payload, dict) or set(payload) != {"answerSets"}:
+        refuse('cần đúng một khóa "answerSets"')
+    sets = payload["answerSets"]
+    if not isinstance(sets, list) or len(sets) != 1 or not isinstance(sets[0], dict) or set(sets[0]) != {"taskId", "answers"}:
+        refuse('"answerSets" phải có đúng 1 phần tử gồm "taskId" và "answers"')
+    if sets[0]["taskId"] != task_id:
+        refuse('"taskId" phải là task đang chạy')
+    answers = sets[0]["answers"]
+    if not isinstance(answers, list) or not 1 <= len(answers) <= MAX_EDITED_ANSWERS:
+        refuse(f'"answers" phải có 1 đến {MAX_EDITED_ANSWERS} đáp án')
+    for answer in answers:
+        if not isinstance(answer, dict):
+            refuse("mỗi đáp án phải là một object")
+        if kind == "text":
+            text = answer.get("text")
+            if set(answer) != {"text"} or not isinstance(text, str) or not 1 <= len(text.strip()) <= 4000:
+                refuse('đáp án chữ chỉ có "text" (1 đến 4000 ký tự)')
+            continue
+        keys = set(answer)
+        if not {"mediaItemName", "start", "end"} <= keys <= {"mediaItemName", "mediaItemCollectionName", "start", "end"}:
+            refuse('đáp án frame cần "mediaItemName", "start", "end" (tùy chọn "mediaItemCollectionName")')
+        for name in ("mediaItemName", "mediaItemCollectionName"):
+            value = answer.get(name)
+            if name in answer and (not isinstance(value, str) or not 1 <= len(value) <= 128
+                                   or any(ord(char) < 32 for char in value)):
+                refuse(f'"{name}" phải là chuỗi 1 đến 128 ký tự')
+        start, end = answer["start"], answer["end"]
+        if type(start) is not int or type(end) is not int or not 0 <= start <= end <= MAX_ANSWER_MS:
+            refuse('"start"/"end" phải là số nguyên mili giây, 0 ≤ start ≤ end')
+    return payload
+
+
 @dataclass
 class DRESConnection:
     client: DRESClient = field(repr=False)
@@ -454,8 +495,12 @@ class DRESConnection:
                     "selection": {"answer_text": text.strip()}, "payload": payload,
                     "run": snapshot, "evaluation_id": self.run_id}
 
-    def submit_preview(self, token, groups):
+    def submit_preview(self, token, groups, edited_payload=None):
         with self.lock:
+            pending = self.previews.get(token)
+            if edited_payload is not None and pending is not None:
+                # Invalid edits are refused before the one-use token is spent, so the user can fix and resend.
+                edited_payload = validated_edited_payload(edited_payload, pending["kind"], pending["task_id"])
             # Consume BEFORE any remote work: double clicks and uncertain errors never retry.
             preview = self.previews.pop(token, None)
             if preview is None or preview["expires"] < monotonic():
@@ -471,7 +516,9 @@ class DRESConnection:
                     raise DRESError("Mapping đã thay đổi; bài chưa được gửi. Chọn lại kết quả", 409)
             elif not expects_text_answer(current):
                 raise DRESError("Task không còn yêu cầu đáp án chữ; bài chưa được gửi", 409)
-            return self.client.submit(self.run_id, preview["payload"])
+            payload = preview["payload"] if edited_payload is None else edited_payload
+            result = self.client.submit(self.run_id, payload)
+            return dict(result, edited=payload != preview["payload"], submitted_payload=payload)
 
 
 class DRESConnections:
