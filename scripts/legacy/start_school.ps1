@@ -37,7 +37,11 @@ try {
     $listener = Get-NetTCPConnection -LocalPort $settings.local_port -State Listen -ErrorAction SilentlyContinue
     if (-not $listener) {
         $forward = "127.0.0.1:$($settings.local_port):127.0.0.1:$($settings.remote_port)"
-        $tunnel = Start-Process -FilePath "ssh.exe" -ArgumentList '-N','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ExitOnForwardFailure=yes','-o','ServerAliveInterval=30','-o','ServerAliveCountMax=3','-L',$forward,$settings.target -PassThru -WindowStyle Hidden
+        # ssh exits when the network drops (ServerAlive); a hidden loop restarts it so searches recover.
+        # EncodedCommand: Windows PowerShell 5.1 does not quote Start-Process arguments.
+        $loop = "while (`$true) { & ssh.exe -N -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -L $forward $($settings.target); Start-Sleep -Seconds 3 }"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($loop))
+        $tunnel = Start-Process -FilePath "powershell.exe" -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$encoded -PassThru -WindowStyle Hidden
     }
     # One-command start: if the worker is down, start it in its existing root (same token,
     # same settings) and wait until it has loaded. The token never leaves the school host.
@@ -80,7 +84,10 @@ try {
     & (Join-Path $ProjectRoot "scripts/start_kis.ps1") -Python $Python -Provider $Provider -Model $Model
 } finally {
     if ($null -ne $tunnel -and -not $tunnel.HasExited) {
+        # Stop the restart loop first, then its ssh child, or the loop would start ssh again.
+        $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($tunnel.Id)"
         Stop-Process -Id $tunnel.Id -ErrorAction SilentlyContinue
+        $children | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
     }
     Remove-Item Env:KIS_WORKER_TOKEN -ErrorAction SilentlyContinue
     Remove-Item Env:KIS_WORKER_URL -ErrorAction SilentlyContinue
