@@ -5,6 +5,7 @@ import binascii
 import csv
 import hashlib
 from dataclasses import dataclass, field
+from http.client import HTTPSConnection
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import logging
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 from threading import Lock
 from time import monotonic
 from urllib.error import HTTPError, URLError
@@ -77,6 +79,47 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+# Campus Wi-Fi resolves the DRES host to one IP that drops port 443; without a short
+# per-address connect timeout every request waited the full 15 s before falling back.
+DRES_CONNECT_TIMEOUT = 3
+_reachable_ip = {}
+
+
+def _connect_reachable(address, timeout, source_address=None):
+    """Try each resolved address with a short connect timeout, last good IP first."""
+    host, port = address
+    numeric = isinstance(timeout, (int, float))
+    error = OSError(f"Không phân giải được {host}")
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    infos.sort(key=lambda info: info[4][0] != _reachable_ip.get(host))
+    for family, kind, proto, _, ip_port in infos:
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(min(timeout, DRES_CONNECT_TIMEOUT) if numeric else DRES_CONNECT_TIMEOUT)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(ip_port)
+            sock.settimeout(timeout if numeric else socket.getdefaulttimeout())
+        except OSError as exc:
+            sock.close()
+            error = exc
+            continue
+        _reachable_ip[host] = ip_port[0]
+        return sock
+    raise error
+
+
+class _ReachableHTTPSConnection(HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect_reachable
+
+
+class _ReachableHTTPSHandler(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_ReachableHTTPSConnection, req, context=self._context)
+
+
 class DRESClient:
     def __init__(self, base_url, session="", opener=None):
         self.base_url = base_url.rstrip("/")
@@ -85,7 +128,7 @@ class DRESClient:
         self._hint_sequence = []
         if session:
             self.set_session(session)
-        self.opener = opener or build_opener(HTTPSHandler(context=_api_ssl_context()), _NoRedirect())
+        self.opener = opener or build_opener(_ReachableHTTPSHandler(context=_api_ssl_context()), _NoRedirect())
 
     def set_session(self, value):
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,256}", value):
