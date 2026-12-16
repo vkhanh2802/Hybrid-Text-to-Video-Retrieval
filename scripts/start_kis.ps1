@@ -1,4 +1,4 @@
-param([string]$Python = "", [ValidateSet("gemini", "groq")][string]$Provider = "gemini", [string]$Model = "", [switch]$CheckApi, [switch]$PromptForKey)
+param([string]$Python = "", [ValidateSet("gemini", "groq")][string]$Provider = "groq", [string]$Model = "", [switch]$CheckApi, [switch]$PromptForKey)
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
