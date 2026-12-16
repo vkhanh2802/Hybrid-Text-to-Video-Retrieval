@@ -850,7 +850,7 @@ function displayDresConnection(payload) {
       if (dresDialog.open && !dresSending) dresDialog.close();
     }
     dresRunId.value = run.evaluation_id;
-    setDresStatus(`${payload.user?.username || "Đã xác thực"} · ${run.name || run.evaluation_id} · ${run.evaluation_status} / ${run.task_status}${run.task?.name ? ` · Task: ${run.task.name}` : ""}${run.can_submit ? (dresAnswerMode === "text" ? " · Task QA: nhập đáp án chữ bên dưới, không nộp frame." : " · Có thể chọn frame để nộp.") : " · Chưa có task đang nhận bài."}`);
+    setDresStatus(`${payload.user?.username || "Đã xác thực"} · ${run.name || run.evaluation_id} · ${run.evaluation_status} / ${run.task_status}${run.task?.name ? ` · Task: ${run.task.name}` : ""}${run.can_submit ? (dresAnswerMode === "text" ? " · Task QA: nhập đáp án ở ô QA, rồi nộp frame chứa đáp án." : " · Có thể chọn frame để nộp.") : " · Chưa có task đang nhận bài."}`);
   }
   renderSearchMode();
   setDresControls();
@@ -951,15 +951,15 @@ async function prepareDresSubmission(result) {
     dresSession.focus();
     return;
   }
-  if (dresAnswerMode === "text") {
-    setDresStatus("Task hiện tại yêu cầu đáp án chữ (QA). Nhập đáp án vào ô QA hoặc làm mới task nếu ban tổ chức đã chuyển câu.", true);
+  if (dresAnswerMode === "text" && !qaAnswerText()) {
+    setDresStatus("Task QA: nhập đáp án vào ô QA trước, rồi bấm nộp trên frame chứa đáp án.", true);
     document.querySelector("#dres-qa-answer").focus();
     return;
   }
   setDresControls(true);
   try {
     const base = { video_id: result.video_id, frame_id: result.frame_id, image_number: result.image_number };
-    const preview = await dresApi("preview", { ...base, task_id: dresTaskId });
+    const preview = await dresApi("preview", { ...base, task_id: dresTaskId, ...qaAnswerField() });
     dresAdjust = { base, current: { ...base }, offset: 0, keyframes: null };
     showDresPreview(preview);
   } catch (error) {
@@ -970,11 +970,20 @@ async function prepareDresSubmission(result) {
   }
 }
 
+// QA answers are sent as QA-<answer>-<video>-<ms>; the server builds it from the chosen frame.
+function qaAnswerText() {
+  return dresAnswerMode === "text" ? document.querySelector("#dres-qa-answer").value.trim() : "";
+}
+
+function qaAnswerField() {
+  return dresAnswerMode === "text" ? { answer_text: qaAnswerText() } : {};
+}
+
 function showDresPreview(preview) {
   dresPreview = preview;
   const selected = preview.selection;
-  const label = preview.submission_type === "text" ? "Đáp án chữ QA (nhập thủ công)"
-    : `${selected.video_id} · IMG ${selected.image_number} · FRAME ${selected.frame_id} · ${selected.timestamp_seconds.toFixed(3)}s (${selected.timestamp_ms} ms)`;
+  const label = (preview.submission_type === "text" ? `QA "${selected.answer_text}" · ` : "")
+    + `${selected.video_id} · IMG ${selected.image_number} · FRAME ${selected.frame_id} · ${selected.timestamp_seconds.toFixed(3)}s (${selected.timestamp_ms} ms)`;
   document.querySelector("#dres-selection").textContent = `${label} · Task: ${preview.run.task?.name || preview.run.task_id} · Run ${preview.evaluation_id}`;
   dresPayloadEditor.value = JSON.stringify(preview.payload, null, 2);
   markDresPayloadEdited();
@@ -996,7 +1005,7 @@ const frameAdjustButtons = ["#dres-kf-prev", "#dres-kf-next", "#dres-frame-minus
 
 function renderFrameAdjust(preview) {
   const panel = document.querySelector("#dres-frame-adjust");
-  panel.hidden = preview.submission_type === "text" || !dresAdjust;
+  panel.hidden = !dresAdjust;
   if (panel.hidden) return;
   const { current, offset } = dresAdjust;
   const selected = preview.selection;
@@ -1028,7 +1037,7 @@ async function adjustDresFrame(change) {
       dresAdjust.current = { video_id: dresAdjust.base.video_id, ...list[index] };
       dresAdjust.offset = 0;
     }
-    const preview = await dresApi("preview", { ...dresAdjust.current, frame_offset: dresAdjust.offset, task_id: dresTaskId });
+    const preview = await dresApi("preview", { ...dresAdjust.current, frame_offset: dresAdjust.offset, task_id: dresTaskId, ...qaAnswerField() });
     showDresPreview(preview);
   } catch (error) {
     Object.assign(dresAdjust, previous);
@@ -1043,20 +1052,11 @@ async function adjustDresFrame(change) {
   ["#dres-frame-plus", "frame+1"], ["#dres-frame-reset", "reset"]]
   .forEach(([id, change]) => document.querySelector(id).addEventListener("click", () => adjustDresFrame(change)));
 
-document.querySelector("#dres-qa-form").addEventListener("submit", async (event) => {
+document.querySelector("#dres-qa-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  if (dresBusy || dresSending || !dresConnected) return;
-  const text = document.querySelector("#dres-qa-answer").value.trim();
-  if (!text) return;
-  setDresControls(true);
-  try {
-    showDresPreview(await dresApi("preview/text", { answer_text: text, task_id: dresTaskId }));
-  } catch (error) {
-    dresPreview = null;
-    setDresStatus(error.message, true);
-  } finally {
-    setDresControls();
-  }
+  setDresStatus(qaAnswerText()
+    ? "Đã có đáp án QA. Bấm nộp trên frame chứa đáp án để xem trước QA-<đáp án>-<video>-<ms>."
+    : "Nhập đáp án QA trước.", !qaAnswerText());
 });
 
 // The confirm dialog's JSON is editable. Unchanged JSON submits the server's preview as before;
@@ -1111,7 +1111,7 @@ dresConfirmButton.addEventListener("click", async () => {
     dresSubmitStatus.textContent = message;
     setDresStatus(message, !result.accepted || result.verdict === "WRONG");
     const item = document.createElement("li");
-    item.textContent = `${preview.submission_type === "text" ? "Đáp án QA" : `${preview.selection.video_id} @ ${preview.selection.timestamp_ms} ms`} — ${message}`;
+    item.textContent = `${preview.submission_type === "text" ? `QA "${preview.selection.answer_text}" · ` : ""}${preview.selection.video_id} @ ${preview.selection.timestamp_ms} ms — ${message}`;
     document.querySelector("#dres-history").prepend(item);
   } catch (error) {
     if (error.status === 422 && error.message.startsWith("JSON đã sửa")) {

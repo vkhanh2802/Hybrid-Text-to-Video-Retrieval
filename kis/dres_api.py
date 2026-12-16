@@ -38,6 +38,7 @@ class DRESSelection(BaseModel):
     frame_id: int = Field(strict=True, ge=0)
     frame_offset: int = Field(default=0, strict=True, ge=-250, le=250)
     task_id: str | None = Field(default=None, min_length=1, max_length=128)
+    answer_text: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class DRESSubmitRequest(BaseModel):
@@ -45,12 +46,6 @@ class DRESSubmitRequest(BaseModel):
     preview_id: str = Field(min_length=16, max_length=128)
     confirmed: bool = Field(strict=True)
     payload: dict | None = None  # user-edited answer JSON; validated against the preview's task
-
-
-class DRESTextAnswer(BaseModel):
-    model_config = {"extra": "forbid"}
-    answer_text: str = Field(min_length=1, max_length=4000)
-    task_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class DRESTaskSearch(BaseModel):
@@ -178,7 +173,8 @@ def create_dres_router(groups_provider, connections=None, client_factory=DRESCli
     def preview(body: DRESSelection, request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
         try:
-            return get_connection(request).preview(body.model_dump(exclude={"task_id"}), groups_provider(), task_id=body.task_id)
+            return get_connection(request).preview(body.model_dump(exclude={"task_id", "answer_text"}), groups_provider(),
+                                                   task_id=body.task_id, answer_text=body.answer_text)
         except (DRESError, ValueError, OSError) as exc:
             fail(exc)
 
@@ -189,14 +185,6 @@ def create_dres_router(groups_provider, connections=None, client_factory=DRESCli
             raise HTTPException(status_code=422, detail="Cần xác nhận trước khi gửi bài")
         try:
             return get_connection(request).submit_preview(body.preview_id, groups_provider(), edited_payload=body.payload)
-        except (DRESError, ValueError, OSError) as exc:
-            fail(exc)
-
-    @router.post("/preview/text")
-    def preview_text(body: DRESTextAnswer, request: Request, response: Response):
-        response.headers["Cache-Control"] = "no-store"
-        try:
-            return get_connection(request).preview_text(body.answer_text, task_id=body.task_id)
         except (DRESError, ValueError, OSError) as exc:
             fail(exc)
 

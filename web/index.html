@@ -6,7 +6,7 @@
   <meta name="description" content="KIS video keyframe retrieval interface">
   <title>KIS Framefinder</title>
   <link rel="stylesheet" href="/assets/styles.css?v=console-20261120b">
-  <script src="/assets/app.js?v=console-20261120b" defer></script>
+  <script src="/assets/app.js?v=console-20261216qa" defer></script>
 </head>
 <body>
   <header class="masthead">
@@ -138,9 +138,9 @@
         </div>
         <form id="dres-qa-form" class="dres-qa-form" hidden>
           <label for="dres-qa-answer">Đáp án chữ cho câu QA hiện tại</label>
-          <textarea id="dres-qa-answer" rows="2" maxlength="4000" required placeholder="Nhập đáp án đúng định dạng yêu cầu của đề…" aria-describedby="dres-qa-note" disabled></textarea>
-          <p id="dres-qa-note" class="search-note">Xem trước JSON trước khi gửi.</p>
-          <div class="dres-actions"><button id="dres-qa-preview" type="submit">Xem trước đáp án QA</button></div>
+          <textarea id="dres-qa-answer" rows="1" maxlength="200" required placeholder="Ví dụ: 137" aria-describedby="dres-qa-note" disabled></textarea>
+          <p id="dres-qa-note" class="search-note">Nhập đáp án, rồi bấm nộp trên frame chứa đáp án. Bài gửi dạng QA-&lt;đáp án&gt;-&lt;video&gt;-&lt;ms&gt;, ví dụ QA-137-L23_V017-38120.</p>
+          <div class="dres-actions"><button id="dres-qa-preview" type="submit">Kiểm tra đáp án</button></div>
         </form>
       </section>
 

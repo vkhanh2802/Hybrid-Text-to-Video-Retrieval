@@ -382,6 +382,19 @@ MAX_EDITED_ANSWERS = 10
 MAX_ANSWER_MS = 24 * 3600 * 1000
 
 
+MAX_QA_ANSWER_CHARS = 200
+
+
+def qa_answer(text):
+    """One-line QA answer; it is embedded in QA-<answer>-<video>-<ms>."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Task QA: nhập đáp án trước khi chọn frame để nộp")
+    text = text.strip()
+    if len(text) > MAX_QA_ANSWER_CHARS or "\n" in text or "\r" in text:
+        raise ValueError(f"Đáp án QA phải nằm trên một dòng, tối đa {MAX_QA_ANSWER_CHARS} ký tự")
+    return text
+
+
 def validated_edited_payload(payload, kind, task_id):
     """User-edited submit JSON: same DRES v2 shape as the preview, current task only."""
     def refuse(reason):
@@ -502,41 +515,31 @@ class DRESConnection:
                                       "has_supplemental_description": bool(video_description),
                                       "query_text_chars": len(text)})
 
-    def preview(self, selection, groups, task_id=None):
+    def preview(self, selection, groups, task_id=None, answer_text=None):
         with self.lock:
             snapshot = self.client.snapshot(self.run_id)
             if task_id is not None and task_id != snapshot.get("task_id"):
                 raise DRESError("Frame được chọn thuộc task cũ; chưa chuẩn bị bài nộp", 409)
             if not snapshot["can_submit"]:
                 raise DRESError("DRES chưa có task đang RUNNING; không thể chuẩn bị nộp", 409)
-            if expects_text_answer(snapshot):
-                raise DRESError("Task hiện tại yêu cầu đáp án chữ (QA); dùng ô đáp án QA thay vì gửi frame", 409)
+            qa = expects_text_answer(snapshot)
+            if qa:
+                answer_text = qa_answer(answer_text)
+            elif answer_text is not None:
+                raise DRESError("Task hiện tại không phải QA; nộp frame, không kèm đáp án chữ", 409)
             mapped = mapped_submission(groups=groups, **selection)
-            payload = {"answerSets": [{"taskId": snapshot["task_id"], "answers": [mapped["answer"]]}]}
+            # QA tasks want one text answer naming the evidence frame: QA-<answer>-<video>-<ms>.
+            answer = ({"text": f"QA-{answer_text}-{mapped['video_id']}-{mapped['timestamp_ms']}"}
+                      if qa else mapped["answer"])
+            kind = "text" if qa else "frame"
+            payload = {"answerSets": [{"taskId": snapshot["task_id"], "answers": [answer]}]}
             token = secrets.token_urlsafe(24)
             self.previews.clear()
-            self.previews[token] = {"kind": "frame", "expires": monotonic() + PREVIEW_TTL,
+            self.previews[token] = {"kind": kind, "expires": monotonic() + PREVIEW_TTL,
                 "selection": selection, "mapped": mapped, "payload": payload, "task_id": snapshot["task_id"]}
-            return {"submission_type": "frame", "preview_id": token, "expires_in_seconds": PREVIEW_TTL, "selection": mapped,
+            return {"submission_type": kind, "preview_id": token, "expires_in_seconds": PREVIEW_TTL,
+                    "selection": dict(mapped, answer_text=answer_text) if qa else mapped,
                     "payload": payload, "run": snapshot, "evaluation_id": self.run_id}
-
-    def preview_text(self, text, task_id=None):
-        if not isinstance(text, str) or not text.strip() or len(text) > 4000:
-            raise ValueError("Đáp án QA phải có từ 1 đến 4000 ký tự")
-        with self.lock:
-            snapshot = self.client.snapshot(self.run_id)
-            if task_id is not None and task_id != snapshot.get("task_id"):
-                raise DRESError("Đáp án thuộc task cũ; chưa chuẩn bị bài nộp", 409)
-            if not snapshot["can_submit"] or not expects_text_answer(snapshot):
-                raise DRESError("Chưa có task QA đang RUNNING; làm mới task trước khi chuẩn bị đáp án chữ", 409)
-            payload = {"answerSets": [{"taskId": snapshot["task_id"], "answers": [{"text": text.strip()}]}]}
-            token = secrets.token_urlsafe(24)
-            self.previews.clear()
-            self.previews[token] = {"kind": "text", "expires": monotonic() + PREVIEW_TTL,
-                                   "payload": payload, "task_id": snapshot["task_id"]}
-            return {"submission_type": "text", "preview_id": token, "expires_in_seconds": PREVIEW_TTL,
-                    "selection": {"answer_text": text.strip()}, "payload": payload,
-                    "run": snapshot, "evaluation_id": self.run_id}
 
     def submit_preview(self, token, groups, edited_payload=None):
         with self.lock:
@@ -551,14 +554,12 @@ class DRESConnection:
             current = self.client.snapshot(self.run_id)
             if not current["can_submit"] or current["task_id"] != preview["task_id"]:
                 raise DRESError("Task đã thay đổi hoặc dừng; bài chưa được gửi. Kiểm tra task mới", 409)
-            if preview["kind"] == "frame":
-                if expects_text_answer(current):
-                    raise DRESError("Task yêu cầu đáp án chữ; không gửi frame", 409)
-                mapped = mapped_submission(groups=groups, **preview["selection"])
-                if mapped != preview["mapped"]:
-                    raise DRESError("Mapping đã thay đổi; bài chưa được gửi. Chọn lại kết quả", 409)
-            elif not expects_text_answer(current):
+            if preview["kind"] == "frame" and expects_text_answer(current):
+                raise DRESError("Task yêu cầu đáp án chữ; không gửi frame", 409)
+            if preview["kind"] == "text" and not expects_text_answer(current):
                 raise DRESError("Task không còn yêu cầu đáp án chữ; bài chưa được gửi", 409)
+            if mapped_submission(groups=groups, **preview["selection"]) != preview["mapped"]:
+                raise DRESError("Mapping đã thay đổi; bài chưa được gửi. Chọn lại kết quả", 409)
             payload = preview["payload"] if edited_payload is None else edited_payload
             result = self.client.submit(self.run_id, payload)
             return dict(result, edited=payload != preview["payload"], submitted_payload=payload)
