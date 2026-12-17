@@ -833,6 +833,7 @@ function displayDresConnection(payload) {
       clearDresTask();
       resetVideoDescription();
       document.querySelector("#dres-qa-answer").value = "";
+      qaFrame = null;
       dresPreview = null;
       if (dresDialog.open && !dresSending) dresDialog.close();
     }
@@ -951,8 +952,9 @@ async function prepareDresSubmission(result) {
     dresSession.focus();
     return;
   }
+  if (dresAnswerMode === "text") qaFrame = result;
   if (dresAnswerMode === "text" && !qaAnswerText()) {
-    setDresStatus("Task QA: nhập đáp án vào ô QA trước, rồi bấm nộp trên frame chứa đáp án.", true);
+    setDresStatus(`Đã chọn ${result.video_id} · IMG ${result.image_number}. Nhập đáp án QA rồi bấm "Xem JSON QA".`);
     document.querySelector("#dres-qa-answer").focus();
     return;
   }
@@ -971,6 +973,8 @@ async function prepareDresSubmission(result) {
 }
 
 // QA answers are sent as QA-<answer>-<video>-<ms>; the server builds it from the chosen frame.
+let qaFrame = null;
+
 function qaAnswerText() {
   return dresAnswerMode === "text" ? document.querySelector("#dres-qa-answer").value.trim() : "";
 }
@@ -1054,9 +1058,9 @@ async function adjustDresFrame(change) {
 
 document.querySelector("#dres-qa-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  setDresStatus(qaAnswerText()
-    ? "Đã có đáp án QA. Bấm nộp trên frame chứa đáp án để xem trước QA-<đáp án>-<video>-<ms>."
-    : "Nhập đáp án QA trước.", !qaAnswerText());
+  if (!qaAnswerText()) return setDresStatus("Nhập đáp án QA trước.", true);
+  if (!qaFrame) return setDresStatus('Bấm "Chọn frame để nộp DRES" trên frame chứa đáp án.', true);
+  prepareDresSubmission(qaFrame);
 });
 
 // The confirm dialog's JSON is editable. Unchanged JSON submits the server's preview as before;
