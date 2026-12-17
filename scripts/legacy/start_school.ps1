@@ -1,7 +1,7 @@
 param(
     [string]$Python = "",
     [string]$WorkerConfig = "config/school-runtime-siglip2.local.json",
-    [ValidateSet("gemini", "groq")][string]$Provider = "groq",
+    [ValidateSet("gemini", "groq")][string]$Provider = "gemini",
     [string]$Model = "",
     [switch]$WithQwen
 )
