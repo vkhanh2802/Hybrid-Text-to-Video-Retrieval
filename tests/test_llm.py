@@ -728,7 +728,7 @@ class GroqLauncherTest(unittest.TestCase):
             env.pop("GROQ_API_KEY", None)
             env.pop("KIS_LLM_API_KEY", None)
             command = ("function Read-Host { throw 'Must not prompt when a User key is configured' }; "
-                       f"& '{KIS_ROOT / 'start_kis.ps1'}' -Provider groq -Python '{probe}'")
+                       f"& '{KIS_ROOT / 'scripts/start_kis.ps1'}' -Provider groq -Python '{probe}'")
             result = subprocess.run([shutil.which("powershell.exe"), "-NoProfile", "-Command", command],
                                     env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -765,7 +765,7 @@ class GroqLauncherTest(unittest.TestCase):
                         "if (-not $AsSecureString) { throw 'Prompt must mask the key' }; "
                         "$env:TEST_PROMPT_USED = 'yes'; "
                         "ConvertTo-SecureString 'launch-test-key' -AsPlainText -Force }; "
-                        f"& '{KIS_ROOT / 'start_kis.ps1'}' -Provider groq -Python '{probe}'"
+                        f"& '{KIS_ROOT / 'scripts/start_kis.ps1'}' -Provider groq -Python '{probe}'"
                         + (" -PromptForKey" if not existing_key else "")
                     )
                     result = subprocess.run([shutil.which("powershell.exe"), "-NoProfile", "-Command", command],
@@ -785,7 +785,7 @@ class GroqLauncherTest(unittest.TestCase):
                 'echo Query API check OK\nexit /b 0\n', encoding="ascii",
             )
             env = {**os.environ, "GROQ_API_KEY": "launch-test-key"}
-            command = f"& '{KIS_ROOT / 'start_kis.ps1'}' -Provider groq -Python '{probe}' -CheckApi"
+            command = f"& '{KIS_ROOT / 'scripts/start_kis.ps1'}' -Provider groq -Python '{probe}' -CheckApi"
             result = subprocess.run([shutil.which("powershell.exe"), "-NoProfile", "-Command", command],
                                     env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)

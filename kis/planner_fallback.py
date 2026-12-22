@@ -1,7 +1,7 @@
 """Validated Groq planning with an explicit, stateless OpenCode fallback.
 
 Only query text and the public schema are sent to OpenCode. No agent session,
-tools, DRES submission, or credential export is involved.
+tools or credential export is involved.
 """
 
 from dataclasses import dataclass
@@ -104,9 +104,9 @@ class OpenCodeQueryStructurer:
                 json.dumps(body, ensure_ascii=False)]
         if os.name == "nt" and len(subprocess.list2cmdline(args)) > 30000:
             raise QueryPlanningError("OpenCode fallback: query vượt giới hạn lệnh Windows; hãy rút ngắn query.")
-        # CLI owns service discovery/auth. Never forward KIS, Groq or DRES secrets.
+        # CLI owns service discovery/auth. Never forward KIS or provider secrets.
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("KIS_", "GROQ_", "GEMINI_", "DRES_"))
+               if not k.startswith(("KIS_", "GROQ_", "GEMINI_"))
                and k not in {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MODEL_API_KEY", "META_API_KEY"}}
         try:
             result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",

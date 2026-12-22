@@ -6,14 +6,12 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-import zipfile
 
 from PIL import Image
 
 from kis.ocr import (OCRConfig, OCRRetriever, SCHEMA, contains_literal, digest, fuse_ocr,
                      literal_queries, normalize_text, search_ocr, validate_frame)
 from tools.build_ocr import LocalPaddleOCR, build_index, extract
-from tools.prepare_ocr_pilot import prepare
 
 
 def engine():
@@ -212,45 +210,6 @@ class OCRExtractionTest(OCRFixture):
         self.assertEqual(factory.call_args.kwargs["device"], "cpu")
         self.assertFalse(factory.call_args.kwargs["use_doc_unwarping"])
         self.assertEqual(factory.call_args.kwargs["text_detection_model_dir"], str(self.root / "det"))
-
-    def test_pilot_bundle_is_bounded_label_free_and_notebook_compiles(self):
-        packet, archive, book = self.root / "packet", self.root / "pilot.zip", self.root / "pilot.ipynb"
-        result = prepare(packet, archive, book, self.images, self.mapping, max_frames=2)
-        self.assertEqual(result["frames"], 2)
-        self.assertFalse(result["model_run_locally"])
-        with zipfile.ZipFile(archive) as z:
-            self.assertFalse(any("caption" in p or "qrels" in p or "credential" in p for p in z.namelist()))
-            manifest = json.loads(z.read("manifest.json"))
-            self.assertFalse(manifest["contains_generated_captions"])
-        document = json.loads(book.read_text(encoding="utf-8"))
-        for cell in document["cells"]:
-            if cell["cell_type"] == "code":
-                compile("".join(cell["source"]), "ocr-pilot", "exec")
-        with self.assertRaises(FileExistsError):
-            prepare(packet, archive, book, self.images, self.mapping, max_frames=2)
-
-    def test_pilot_bootstrap_accepts_zip_and_kaggle_expanded_input_without_model(self):
-        import shutil
-
-        packet, archive, book = self.root / "packet", self.root / "pilot.zip", self.root / "pilot.ipynb"
-        prepare(packet, archive, book, self.images, self.mapping, max_frames=2)
-        document = json.loads(book.read_text(encoding="utf-8"))
-        bootstrap = "".join(next(c["source"] for c in document["cells"] if c["cell_type"] == "code"))
-        for mode in ("zip", "expanded"):
-            inputs = self.root / (mode + "_input")
-            inputs.mkdir()
-            work = self.root / (mode + "_work")
-            if mode == "zip":
-                shutil.copyfile(archive, inputs / "kis-ocr-pilot-20261104.zip")
-            else:
-                shutil.copytree(packet, inputs / "expanded")
-            code = bootstrap.replace("'/kaggle/input'", repr(str(inputs))).replace(
-                "'/kaggle/working/kis-ocr-pilot'", repr(str(work)))
-            scope = {}
-            exec(compile(code, "ocr-bootstrap-fixture", "exec"), scope)
-            self.assertEqual(len(scope["manifest"]["frames"]), 2)
-            self.assertTrue((scope["root"] / "tools/build_ocr.py").is_file())
-
 
 if __name__ == "__main__":
     unittest.main()

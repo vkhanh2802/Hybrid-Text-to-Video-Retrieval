@@ -45,16 +45,18 @@ apart, and an event without enough evidence is reported as missing.
 
 A sequence is a suggestion based on similarity. The system does not verify the action.
 
-## DRES integration
+## Image and video queries
 
-[`dres.py`](../kis/dres.py) and [`dres_api.py`](../kis/dres_api.py) handle login, task
-polling, media, and submission. A submission needs a one-use preview token, and results
-are dropped if the active task changed during the search. Session data stays in memory.
+[`media_query.py`](../kis/media_query.py) validates the upload and turns it into one query
+vector. An image is decoded in memory. A video is sampled at up to 2 frames per second, with
+at most six frames, and its normalised frame vectors are averaged. The temporary video file
+is deleted before inference starts. Averaging describes appearance only, so motion and order
+are not matched.
+
+With a text description, the text goes through the whole pipeline above and the two rankings
+are merged by the same RRF formula, with weights of 0.7 for text and 0.3 for the upload.
 
 ## Deployment
 
-- **Local:** web app, Milvus, and models on one machine.
-- **Remote worker:** [`school_worker.py`](../kis/school_worker.py) serves retrieval from a
-  CPU server, using exact cosine search instead of Milvus.
-  [`remote_worker.py`](../kis/remote_worker.py) calls it through an SSH tunnel with a
-  token, and refuses to run if the two sides have different model settings.
+The web app, Milvus, and the models run on one machine. Text and image encoders use the CPU;
+only the Qwen reranker needs a GPU, and `KIS_DISABLE_VLM=1` turns it off.

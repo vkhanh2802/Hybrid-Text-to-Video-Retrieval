@@ -2,12 +2,10 @@
 
 [![tests](https://github.com/vkhanh2802/Hybrid-Text-to-Video-Retrieval/actions/workflows/tests.yml/badge.svg)](https://github.com/vkhanh2802/Hybrid-Text-to-Video-Retrieval/actions/workflows/tests.yml)
 
-[Tiếng Việt](README.vi.md)
-
-Known-item search over video: describe a scene in Vietnamese or English, and the
-system returns the matching keyframes with their video ID and timestamp. It was
-built for the [HCMC AI Challenge (AIC)](https://aichallenge.vn/) and submits
-answers to the DRES evaluation server used in the contest.
+Known-item search over video: describe a scene in Vietnamese or English, or upload an
+image or a short video, and the system returns the matching keyframes with their video ID
+and frame number. It was built on the data of the
+[HCMC AI Challenge (AIC)](https://aichallenge.vn/).
 
 The configured corpus has **179,945 keyframes from 726 videos**.
 
@@ -19,7 +17,7 @@ The configured corpus has **179,945 keyframes from 726 videos**.
 
 ```mermaid
 flowchart LR
-    Q[Query VI / EN] --> P[LLM planner]
+    Q[Text VI / EN] --> P[LLM planner]
     P --> V[SigLIP2 image search<br/>Milvus]
     P --> B[BM25<br/>captions]
     P --> S[MiniLM<br/>FAISS captions]
@@ -30,7 +28,10 @@ flowchart LR
     F --> E[Object evidence]
     O -.-> E
     E --> R[Qwen2.5-VL rerank<br/>top 20]
-    R --> W[200 frames<br/>Web UI / DRES]
+    R --> W[200 frames<br/>Web UI]
+    M[Image or video] --> I[SigLIP2 image search<br/>Milvus]
+    I -.optional text: 70 / 30 RRF.-> R
+    I --> W
 ```
 
 - **Query planning.** An LLM turns the query into strict JSON: English variants per
@@ -40,12 +41,10 @@ flowchart LR
   are merged with weighted reciprocal rank fusion.
 - **Event sequences.** For "A, then B, then C" queries, dynamic programming finds
   in-order frames within one video under a time-gap limit.
-- **Video queries.** Short clips are sampled, encoded with SigLIP2, and can be fused
-  with a text description.
-- **Contest workflow.** The web app reads the current DRES task, discards results if the
-  task changes mid-search, and shows the exact JSON before sending.
-- **Split deployment.** Retrieval can run on a remote CPU worker over an SSH tunnel while
-  the web app and GPU reranker stay on a laptop.
+- **Image and video queries.** An image, or up to six frames sampled from a video of 60
+  seconds or less, is encoded with SigLIP2 and matched by appearance. An optional text
+  description runs through the full text pipeline and is fused with the visual ranking.
+- **Similar frames.** Any result can be used as the next query.
 
 Design details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -69,7 +68,7 @@ plain HTML/CSS/JavaScript, Docker Compose, GitHub Actions.
 ## Quick start
 
 You need Python 3.11, Docker, and FFmpeg (for video queries). The dataset, vectors, and
-model weights are not included; see the [data layout](docs/data/DATASET.md) (Vietnamese).
+model weights are not included; see the [data layout](docs/DATASET.md) (Vietnamese).
 
 ```powershell
 python -m venv .venv
@@ -98,18 +97,25 @@ $env:KIS_DISABLE_VLM = "1"   # optional: skip the GPU reranker
 .\scripts\start_kis.ps1 -Python ".\.venv\Scripts\python.exe"
 ```
 
-Open <http://127.0.0.1:8000/?mode=manual> to search without DRES.
+Open <http://127.0.0.1:8000>, choose **Text**, **Ảnh** (image), or **Video**, and search.
+The same searches are available over HTTP:
+
+```powershell
+curl.exe -H "Content-Type: application/json" -d '{\"query\": \"a lion dance\"}' http://127.0.0.1:8000/api/search
+curl.exe -H "Content-Type: image/jpeg" --data-binary "@scene.jpg" http://127.0.0.1:8000/api/search/image
+curl.exe -H "Content-Type: video/mp4" --data-binary "@clip.mp4" "http://127.0.0.1:8000/api/search/video?text=red%20shirt"
+```
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `kis/` | Planner, retrieval, fusion, reranking, web API, DRES client |
+| `kis/` | Planner, retrieval, fusion, reranking, web API |
 | `web/` | Browser interface, no build step |
 | `tools/` | Embedding, captioning, OCR, and index building |
 | `config/` | Pinned model revisions and pipeline settings |
 | `tests/` | Unit and interface tests |
-| `scripts/` | Windows launchers |
+| `scripts/` | Windows launcher |
 | `docs/` | Architecture, evaluation, and data format |
 
 ## Data

@@ -3,7 +3,6 @@
 from dataclasses import dataclass, field
 import json
 import os
-import re
 from pathlib import Path
 
 from kis.paths import KIS_ROOT, MAX_VIDEO_GROUP, video_group
@@ -45,7 +44,6 @@ class RuntimeConfig:
     ocr_index: Path | None = None
     ocr_format: str = "strict"
     ocr_root: Path | None = None
-    ocr_manifest_sha256: str | None = None
     # Groups whose captions came from another generator (no internvl_dense_v3 tag).
     legacy_caption_groups: tuple = ()
 
@@ -81,14 +79,11 @@ def load_runtime_config(config_path=None, environ=None):
     if not ocr_index.is_absolute():
         ocr_index = KIS_ROOT / ocr_index
     ocr_format = env.get("KIS_OCR_FORMAT", data.get("ocr_format", "strict"))
-    if ocr_format not in {"strict", "public_json", "school_snapshot"}:
-        raise ValueError("KIS_OCR_FORMAT must be strict, public_json or school_snapshot")
+    if ocr_format not in {"strict", "public_json"}:
+        raise ValueError("KIS_OCR_FORMAT must be strict or public_json")
     public_root = env.get("KIS_OCR_ROOT") or data.get("ocr_root")
-    if ocr_format in {"public_json", "school_snapshot"} and not public_root:
+    if ocr_format == "public_json" and not public_root:
         raise ValueError("public OCR requires explicit KIS_OCR_ROOT")
-    pin = env.get("KIS_OCR_MANIFEST_SHA256") or data.get("ocr_manifest_sha256")
-    if ocr_format == "school_snapshot" and not re.fullmatch(r"[a-f0-9]{64}", pin or ""):
-        raise ValueError("school_snapshot requires pinned KIS_OCR_MANIFEST_SHA256")
     if public_root:
         public_root = Path(public_root)
         if not public_root.is_absolute():
@@ -96,7 +91,7 @@ def load_runtime_config(config_path=None, environ=None):
         public_root = Path(os.path.abspath(public_root))
     return RuntimeConfig(root.resolve(), groups, env.get("KIS_RETRIEVAL_PROFILE") or data["retrieval_profile"],
                          TemporalConfig(**temporal), TextRerankerConfig(**text_reranker), OCRConfig(**ocr), ocr_index.resolve(),
-                          ocr_format, public_root, pin, tuple(data.get("legacy_caption_groups", ())))
+                          ocr_format, public_root, tuple(data.get("legacy_caption_groups", ())))
 
 
 def load_caption_runtime(config):

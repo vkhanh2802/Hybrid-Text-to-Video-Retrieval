@@ -52,11 +52,6 @@ On a separate 10-sequence test, the correct video ranked first for 6 sequences, 
 labelled path appeared in the top 20 for only 2. Finding every frame of a sequence remains
 the weakest part of the system.
 
-## Reproducing
+## Raw data
 
-The raw runs use AIC frames and stay out of the repository. The latency benchmark has a
-mode that needs no dataset:
-
-```powershell
-python tools/benchmark_search_latency.py --synthetic --n 100000
-```
+The raw runs use AIC frames and stay out of the repository.

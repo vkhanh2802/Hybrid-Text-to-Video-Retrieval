@@ -11,7 +11,6 @@ from unittest.mock import Mock, patch
 from kis.ranking import finalize_vlm_ranking
 from kis.text_reranker import (LazyCrossEncoder, TextRerankerConfig, ranking_query,
                                rerank_text_candidates, text_chunks)
-from tools.check_text_reranker import check_cache
 
 
 def candidate(frame, score, text=None):
@@ -193,18 +192,6 @@ class TextRerankerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 TextRerankerConfig(**kwargs)
         self.assertEqual(ranking_query(self.query), ("faithful English query", "stream_queries.visual[0]"))
-
-    def test_cache_check_is_metadata_only_and_pins_revision(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "file"
-            path.write_text("fixture", encoding="utf-8")
-            reader = Mock(return_value=str(path))
-            with patch.dict("sys.modules", {"huggingface_hub": SimpleNamespace(try_to_load_from_cache=reader)}):
-                report = check_cache(self.config)
-            self.assertTrue(report["cache_ready"])
-            self.assertFalse(report["model_loaded"])
-            self.assertTrue(all(c.kwargs["revision"] == self.config.revision for c in reader.call_args_list))
-
 
 if __name__ == "__main__":
     unittest.main()

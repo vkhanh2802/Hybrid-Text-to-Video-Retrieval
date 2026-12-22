@@ -545,32 +545,6 @@ class SearchServiceWarmupAndLockTest(unittest.TestCase):
                 {"primary", "used", "fallback_used", "reason", "primary_seconds", "fallback_seconds"},
             )
 
-            # Remote worker path also preserves response and stage_seconds keys.
-            service.remote_worker = SimpleNamespace(
-                transport_failed=False,
-                retrieve=Mock(return_value={
-                    "candidates": frame_candidates(),
-                    "diagnostics": {
-                        "stage_seconds": {"visual": 0.05},
-                        "retrieval_wall_seconds": 0.05,
-                        "temporal": {"status": "disabled"},
-                        "result_pool": {"status": "complete", "target": 200},
-                    },
-                }),
-            )
-            service.vlm_reranker = None
-            with patch("kis.structure_query.create_query_structurer", return_value=fake_generator), \
-                    patch.object(web_app, "create_structured_query", return_value=structured), \
-                    patch.object(web_app, "rerank_candidates_with_vlm", return_value=frame_candidates()), \
-                    patch.object(web_app, "_resolve_candidate_image_path", return_value=None):
-                remote_response = service.search("a red boat")
-
-            self.assertEqual(set(remote_response.keys()), expected_top_keys)
-            self.assertEqual(
-                set(remote_response["stage_seconds"].keys()),
-                {"visual", "remote_transport_overhead", "vlm", "runtime_load", "query_planning"},
-            )
-
     def test_warmup_loads_runtime_warms_local_encoders_and_precreates_planner(self):
         with _web_app_module() as web_app, \
                 patch.dict("os.environ", {"KIS_WARMUP": "1", "GROQ_API_KEY": "test-key"}, clear=True):

@@ -18,7 +18,7 @@ test = ["httpx"]
 Repository = "https://github.com/vkhanh2802/Hybrid-Text-to-Video-Retrieval"
 
 [tool.setuptools]
-packages = ["kis", "tools", "tools.legacy"]
+packages = ["kis", "tools"]
 
 [tool.setuptools.dynamic]
 dependencies = { file = ["requirements.txt"] }

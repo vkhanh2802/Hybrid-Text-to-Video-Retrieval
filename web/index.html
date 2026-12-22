@@ -5,22 +5,20 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="KIS video keyframe retrieval interface">
   <title>KIS Framefinder</title>
-  <link rel="stylesheet" href="/assets/styles.css?v=console-20261120b">
-  <script src="/assets/app.js?v=console-20261217qa" defer></script>
+  <link rel="stylesheet" href="/assets/styles.css?v=media-20261222">
+  <script src="/assets/app.js?v=media-20261222" defer></script>
 </head>
 <body>
   <header class="masthead">
     <a class="brand" href="/" aria-label="KIS Framefinder home">
       <span class="brand-mark">K</span>
       <span class="brand-text">
-        <span class="eyebrow">HCMC AI Challenge</span>
+        <span class="eyebrow">Hybrid text-to-video retrieval</span>
         <span class="brand-name">Known-Item Search <span>/ console</span></span>
       </span>
     </a>
     <div class="masthead-meta">
-      <a class="pill" href="/?mode=manual">Tự nhập query</a>
-      <a class="pill" href="/">Đề DRES</a>
-      <div class="system-state pill" id="system-state">
+      <div class="system-state" id="system-state">
         <span class="state-dot" aria-hidden="true"></span>
         <span id="state-text">Chưa nạp model</span>
       </div>
@@ -31,36 +29,30 @@
     <aside class="pane pane-search" aria-label="Tìm kiếm">
       <section class="search-hero" aria-labelledby="page-title">
         <p class="eyebrow" aria-hidden="true">Search</p>
-        <h1 id="page-title">Tìm theo đề DRES.</h1>
+        <h1 id="page-title">Tìm cảnh trong kho video</h1>
         <form id="search-form" class="search-form">
-          <div class="query-shell">
-            <p id="official-query-source" class="official-query-source">Đăng nhập DRES để dùng đề chính thức. Không cần nhập text hay tải video.</p>
-            <div id="manual-query-panel" class="video-description-panel" hidden>
-              <label for="manual-query">Mô tả cảnh cần tìm</label>
-              <textarea id="manual-query" rows="5" maxlength="8000" disabled
-                placeholder="Nhập query tiếng Việt hoặc tiếng Anh…"
-                aria-describedby="manual-query-hint"></textarea>
-              <p id="manual-query-hint" class="search-note">Enter để tìm · Shift+Enter xuống dòng.</p>
-            </div>
-            <div id="dres-video-description-panel" class="video-description-panel" hidden>
-              <label for="dres-video-description">Text bổ sung cho query video <span>(không bắt buộc)</span></label>
-              <textarea id="dres-video-description" rows="3" maxlength="2000" disabled
-                placeholder="Ví dụ: Tập trung vào người mặc áo đỏ bên phải, đang cầm một chiếc cốc…"
-                aria-describedby="dres-video-description-hint dres-video-description-count"></textarea>
-              <div class="description-meta">
-                <p id="dres-video-description-hint">Video vẫn lấy từ DRES.</p>
-                <span id="dres-video-description-count">0 / 2000</span>
-              </div>
-            </div>
-            <div class="query-actions">
-              <span class="char-count">NGUỒN: DRES</span>
-              <button id="search-button" type="submit" disabled>
-                <span>Tìm theo đề DRES</span>
-                <span aria-hidden="true">↗</span>
-              </button>
+          <fieldset id="mode-switch" class="mode-switch">
+            <legend>Tìm bằng</legend>
+            <label><input type="radio" name="mode" value="text" autocomplete="off" checked><span>Text</span></label>
+            <label><input type="radio" name="mode" value="image" autocomplete="off"><span>Ảnh</span></label>
+            <label><input type="radio" name="mode" value="video" autocomplete="off"><span>Video</span></label>
+          </fieldset>
+          <div id="media-panel" class="field" hidden>
+            <label id="media-label" for="media-file"></label>
+            <input id="media-file" type="file" aria-describedby="media-hint">
+            <p id="media-hint" class="search-note"></p>
+            <img id="media-image" class="media-preview" alt="Ảnh đã chọn" hidden>
+            <video id="media-video" class="media-preview" controls muted playsinline aria-label="Video đã chọn" hidden></video>
+          </div>
+          <div class="field">
+            <label id="query-text-label" for="query-text">Mô tả cảnh cần tìm</label>
+            <textarea id="query-text" rows="5" aria-describedby="query-text-hint query-text-count"></textarea>
+            <div class="field-meta">
+              <p id="query-text-hint">Enter để tìm · Shift+Enter xuống dòng.</p>
+              <span id="query-text-count"></span>
             </div>
           </div>
-          <p id="search-note" class="search-note">Mỗi lần Tìm sẽ đọc lại toàn bộ đề DRES của task.</p>
+          <button id="search-button" type="submit">Tìm kiếm</button>
         </form>
       </section>
 
@@ -68,7 +60,6 @@
         <div class="loader" aria-hidden="true"><span></span><span></span><span></span></div>
         <div>
           <strong id="loading-title">Đang phân tích và tìm kiếm</strong>
-          <p id="loading-description"></p>
         </div>
       </section>
 
@@ -112,62 +103,6 @@
       </div>
     </main>
 
-    <aside class="pane pane-dres" aria-label="DRES">
-      <p id="dres-status" class="dres-status" role="status" aria-live="polite">Chưa kết nối DRES.</p>
-
-      <section id="dres-task-panel" class="dres-task-panel" hidden aria-labelledby="dres-task-title">
-        <div class="dres-heading">
-          <div><p class="eyebrow">DRES / Current task</p><h2 id="dres-task-title">Đề hiện tại</h2></div>
-        </div>
-        <div class="dres-actions">
-          <a id="dres-viewer" target="_blank" rel="noopener noreferrer" hidden>Mở DRES ↗</a>
-          <button id="dres-refresh" type="button" hidden>Làm mới đề</button>
-          <button id="dres-disconnect" type="button" hidden>Đổi tài khoản</button>
-        </div>
-        <p id="dres-task-meta" class="search-note"></p>
-        <div id="dres-task-content" class="dres-task-content" aria-label="Nội dung đề từ DRES">
-          <div id="dres-task-texts" aria-live="polite"></div>
-          <div id="dres-task-media"></div>
-        </div>
-        <p id="dres-task-message" class="search-note" role="status">Đang đọc đề từ DRES…</p>
-        <div class="dres-manual-query">
-          <label for="dres-manual-toggle">
-            <input id="dres-manual-toggle" type="checkbox" aria-controls="manual-query-panel" aria-expanded="false">
-            <span>Tự nhập query thay đề hiện tại</span>
-          </label>
-        </div>
-        <form id="dres-qa-form" class="dres-qa-form" hidden>
-          <label for="dres-qa-answer">Đáp án chữ cho câu QA hiện tại</label>
-          <textarea id="dres-qa-answer" rows="1" maxlength="200" required placeholder="Ví dụ: 137" aria-describedby="dres-qa-note" disabled></textarea>
-          <p id="dres-qa-note" class="search-note">Nhập đáp án và chọn frame chứa đáp án (thứ tự nào cũng được), rồi xem JSON trước khi gửi. Bài gửi dạng QA-&lt;đáp án&gt;-&lt;video&gt;-&lt;ms&gt;, ví dụ QA-137-L23_V017-38120.</p>
-          <div class="dres-actions"><button id="dres-qa-preview" type="submit">Xem JSON QA</button></div>
-        </form>
-      </section>
-
-      <section id="dres-login-panel" class="dres-panel" aria-labelledby="dres-title">
-        <div class="dres-heading">
-          <div><p class="eyebrow">DRES / Submission</p><h2 id="dres-title">Kết nối &amp; nộp bài</h2></div>
-        </div>
-        <form id="dres-connect-form" class="dres-connect-form">
-          <label>Run ID<input id="dres-run-id" type="text" required maxlength="64" autocomplete="off" placeholder="UUID của evaluation run"></label>
-          <label>Cách đăng nhập<select id="dres-auth-mode"><option value="session">Session ID</option><option value="login">Username / password</option></select></label>
-          <label id="dres-session-field">Session ID<input id="dres-session" type="password" autocomplete="off" required aria-describedby="dres-privacy"></label>
-          <div id="dres-login-fields" class="dres-login-fields" hidden>
-            <label>Username<input id="dres-username" type="text" autocomplete="username" disabled></label>
-            <label>Password<input id="dres-password" type="password" autocomplete="current-password" disabled></label>
-          </div>
-          <div class="dres-actions">
-            <button id="dres-connect" type="submit">Kết nối DRES</button>
-          </div>
-        </form>
-        <p id="dres-privacy" class="search-note">Phiên chỉ giữ trong RAM của server, hết hạn sau 8 giờ.</p>
-      </section>
-
-      <div class="history-block">
-        <p class="eyebrow">Lịch sử nộp</p>
-        <ul id="dres-history" class="dres-history" aria-label="Kết quả nộp trong trang hiện tại"></ul>
-      </div>
-    </aside>
   </div>
 
   <div id="hover-zoom" class="hover-zoom" hidden aria-hidden="true"><img id="hover-zoom-image" alt=""></div>
@@ -181,36 +116,5 @@
     </div>
   </dialog>
 
-  <dialog id="dres-confirm-dialog" class="dres-confirm-dialog" aria-labelledby="dres-confirm-title" aria-describedby="dres-confirm-note">
-    <h2 id="dres-confirm-title">Xác nhận nộp DRES</h2>
-    <p id="dres-selection"></p>
-    <p id="dres-confirm-note">Nộp bài thật, có thể tính lượt/điểm.</p>
-    <div id="dres-frame-adjust" class="dres-frame-adjust" hidden>
-      <img id="dres-frame-image" alt="">
-      <div class="dres-frame-controls">
-        <strong id="dres-frame-label"></strong>
-        <div class="dres-actions">
-          <button id="dres-kf-prev" type="button">◀ Keyframe trước</button>
-          <button id="dres-kf-next" type="button">Keyframe sau ▶</button>
-        </div>
-        <div class="dres-actions">
-          <button id="dres-frame-minus" type="button">−1 frame</button>
-          <button id="dres-frame-plus" type="button">+1 frame</button>
-          <button id="dres-frame-reset" type="button">Về frame đã chọn</button>
-        </div>
-      </div>
-    </div>
-    <div class="dres-payload-head">
-      <label for="dres-payload">JSON gửi DRES <span id="dres-payload-edited" hidden>· đã sửa</span></label>
-      <button id="dres-payload-reset" type="button" hidden>Khôi phục JSON gốc</button>
-    </div>
-    <textarea id="dres-payload" rows="10" spellcheck="false" autocomplete="off" aria-describedby="dres-payload-hint"></textarea>
-    <p id="dres-payload-hint">Có thể sửa trực tiếp (ví dụ start/end, mediaItemName). Server kiểm tra JSON trước khi gửi; JSON sai sẽ không bị tính lượt.</p>
-    <p id="dres-submit-status" role="status" aria-live="polite"></p>
-    <div class="dres-actions">
-      <button id="dres-confirm-submit" type="button">Xác nhận gửi bài thật</button>
-      <button id="dres-cancel-submit" type="button">Hủy</button>
-    </div>
-  </dialog>
 </body>
 </html>

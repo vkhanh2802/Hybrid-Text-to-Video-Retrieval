@@ -14,7 +14,7 @@ from typing import Literal
 from threading import Lock, Thread
 from time import perf_counter
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -24,7 +24,6 @@ from kis.paths import (DATA_DIR, KIS_ROOT, MAPPING_DIR, VIDEO_ID_PATTERN, is_key
                        resolve_video_artifact, video_clip_path, video_image_dir)
 from kis.caption_schema import load_frame_mapping
 from kis.solve_kis import _resolve_candidate_image_path, solve_kis, rerank_candidates_with_vlm
-from kis.dres import MAX_QUERY_TEXT_CHARS, MAX_VIDEO_DESCRIPTION_CHARS
 from kis.ranking import get_search_profile
 from kis.config import load_runtime_config, load_caption_runtime
 from kis.structure_query import MAX_QUERY_CHARS, create_structured_query
@@ -32,11 +31,10 @@ from kis.llm import PROVIDER_PRESETS, load_query_api_config
 from kis.text_reranker import LazyCrossEncoder
 from kis.ocr import OCRRetriever
 from kis.result_pool import WEB_RESULT_LIMIT, require_frame_count
-from kis.video_query import (
-    MAX_VIDEO_BYTES, VIDEO_MIME_TYPES, VIDEO_TEXT_WEIGHT, decode_video_query,
-    retrieve_video_query, fuse_video_text_results, video_query_status,
+from kis.media_query import (
+    IMAGE_MIME_TYPES, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, TEXT_WEIGHT, VIDEO_MIME_TYPES, decode_image_query,
+    decode_video_query, fuse_text_media_results, media_query_status, pool_images, retrieve_media_query,
 )
-from kis.dres_api import create_dres_router
 from kis.planner_fallback import load_fallback_config, plan_query
 
 
@@ -44,6 +42,8 @@ WEB_DIR = KIS_ROOT / "web"
 logger = logging.getLogger(__name__)
 WEB_LLM_LIMIT = 20
 SIMILAR_RESULT_LIMIT = 30  # image-to-image: only the nearest frames
+MAX_MEDIA_TEXT_CHARS = 2000
+MEDIA_VECTOR_CACHE_SIZE = 32
 
 
 class QueryAPISettings(BaseModel):
@@ -254,31 +254,11 @@ def _warmup_enabled():
     return os.environ.get("KIS_WARMUP", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
-def _local_video_encoder_mode():
-    value = os.environ.get("KIS_LOCAL_VIDEO_ENCODER", "auto").strip().lower()
-    if value in {"0", "false", "no", "off"}:
-        return "off"
-    if value in {"1", "true", "yes", "on", "cuda"}:
-        return "on"
-    return "auto"
-
-
-def _video_cache_enabled():
-    return os.environ.get("KIS_VIDEO_CACHE", "1").strip().lower() not in {"0", "false", "no", "off"}
-
-
-_VIDEO_VECTOR_CACHE_MAXSIZE = 32
-
-
 class SearchService:
     def __init__(self):
         self._operation_lock = Lock()
         self._planner_lock = Lock()
-        self._local_video_encoder_lock = Lock()
-        self._local_video_encoder = None
-        self._local_video_encoder_failed = False
-        self._video_vector_cache = OrderedDict()
-        self._video_vector_cache_lock = Lock()
+        self._media_vector_cache = OrderedDict()
         self.state = "cold"
         self.last_error = None
         self.runtime_config = load_runtime_config()
@@ -308,21 +288,10 @@ class SearchService:
         self.object_lookup = None
         self.vlm_reranker = None
         self.image_source = None
-        self.remote_worker = None
-        from kis.remote_worker import RemoteWorker, worker_settings
-        remote = worker_settings()
-        if remote:
-            self.remote_worker = RemoteWorker(remote["url"], remote["token"], self.video_groups)
-            self.image_source = self.remote_worker
-        if self.runtime_config.ocr_format == "school_snapshot":
-            if self.remote_worker is None:
-                raise ValueError("school_snapshot requires the remote school CPU worker")
-            from kis.public_ocr import PublicOCRRetriever
-            PublicOCRRetriever.validate_config(self.ocr_retriever, self.runtime_config.ocr)
         image_settings = local_image_settings()
         folder_id = os.environ.get("KIS_DRIVE_FOLDER_ID") or (
             image_settings.get("drive_folder_id") if image_settings.get("image_source") == "drive_api" else None)
-        if folder_id and self.remote_worker is None:
+        if folder_id:
             try:
                 from kis.local_images import DriveImages
             except ModuleNotFoundError as exc:
@@ -334,11 +303,6 @@ class SearchService:
         return value if isinstance(value, dict) else {}
 
     def _ocr_status(self):
-        if self.remote_worker is not None:
-            info = self.remote_worker.info or {}
-            return {**self.runtime_config.ocr.public(), **info.get("ocr", {
-                "available": False, "loaded": False, "status": "awaiting_worker_handshake"}),
-                "execution": "school_cpu"}
         return {**self.runtime_config.ocr.public(), **self.ocr_retriever.status()}
 
     def status(self):
@@ -352,11 +316,10 @@ class SearchService:
             fallback_status = {"enabled": False, "error": "Invalid planner fallback configuration"}
         return {
             "state": self.state,
-            "input_modes": ["text", "video"],
+            "input_modes": ["text", "image", "video"],
             "result_limit": WEB_RESULT_LIMIT,
             "llm_scoring_limit": WEB_LLM_LIMIT,
-            "frontend_input_source": "dres_official",
-            "video_input": video_query_status(),
+            "media_input": media_query_status(),
             "vlm_enabled": self.vlm_enabled,
             "last_error": self.last_error,
             "retrieval_profile": self.profile.name,
@@ -368,10 +331,7 @@ class SearchService:
             "caption_artifact_root": str(self.caption_artifact_root),
             "video_groups": list(self.video_groups),
             "caption_backend": "internvl_dense_v3",
-            "image_source": ("school_worker" if self.remote_worker is not None else
-                             "drive_api" if self.image_source is not None else "local_files"),
-            "retrieval_backend": "school_worker" if self.remote_worker is not None else "local_milvus",
-            "worker": self.remote_worker.info if self.remote_worker is not None else None,
+            "image_source": "drive_api" if self.image_source is not None else "local_files",
             "image_root": None if self.image_source is not None else str(DATA_DIR),
             "temporary_image_cleanup": self.image_source is not None,
             "query_planner_configured": query_api["configured"],
@@ -379,8 +339,8 @@ class SearchService:
             "query_planner_fallback": fallback_status,
             "last_query_planner": self.last_query_planner,
             "caption_vectors": self.caption_retriever.index.ntotal if self.caption_retriever is not None else None,
-            "caption_groups": (self.remote_worker.info.get("caption_groups", []) if self.remote_worker is not None and self.remote_worker.info
-                               else sorted({item["video_id"].split("_")[0] for item in self.caption_retriever.caption_data}) if self.caption_retriever is not None else []),
+            "caption_groups": (sorted({item["video_id"].split("_")[0] for item in self.caption_retriever.caption_data})
+                               if self.caption_retriever is not None else []),
         }
 
     def _load(self):
@@ -390,13 +350,6 @@ class SearchService:
         self.state = "loading"
         self.last_error = None
         try:
-            if self.remote_worker is not None:
-                from kis.config import MODEL_MANIFEST
-                self.remote_worker.connect(self.runtime_config, MODEL_MANIFEST)
-                self.visual_encoder = self.visual_retriever = self.caption_retriever = self.object_lookup = self.remote_worker
-                self.vlm_reranker = LazyVLMReranker() if self.vlm_enabled else None
-                self.state = "ready"
-                return
             from kis.text import BM25Retriever
             from kis.objects import ObjectMetadataLookup
             from kis.paths import MAPPING_DIR, OBJECTS_DIR
@@ -432,12 +385,10 @@ class SearchService:
         if not VIDEO_ID_PATTERN.fullmatch(video_id) or video_id.split("_")[0] not in self.video_groups:
             raise ValueError("Video nằm ngoài phạm vi tìm kiếm")
         started_at = perf_counter()
-        # School mode: the worker holds the features; the laptop may only have mapping CSVs.
-        vector = None if self.remote_worker is not None else frame_vector(video_id, frame_id)
+        vector = frame_vector(video_id, frame_id)
         with self._operation_lock:
             self._load()
-            results = (self.remote_worker.similar(video_id, frame_id, SIMILAR_RESULT_LIMIT) if vector is None
-                       else self.visual_retriever.search(vector, top_k=SIMILAR_RESULT_LIMIT))
+            results = self.visual_retriever.search(vector, top_k=SIMILAR_RESULT_LIMIT)
             for row in results:
                 row["final_score"] = row["visual_score"] = row["score"]
                 metadata = self.caption_retriever.get_caption(row["video_id"], row["frame_id"]) or {}
@@ -451,55 +402,18 @@ class SearchService:
                 "elapsed_seconds": round(perf_counter() - started_at, 2), "vlm_enabled": False,
                 "result_limit": SIMILAR_RESULT_LIMIT, "temporal_results": [], "results": serialized}
 
-    def _get_local_video_encoder(self):
-        """Optionally load local CUDA SiglipEncoder on the laptop for fast video-query encoding."""
-        if self.remote_worker is None or self._local_video_encoder_failed:
-            return None
-        if _local_video_encoder_mode() == "off":
-            return None
-        if self._local_video_encoder is not None:
-            return self._local_video_encoder
-        with self._local_video_encoder_lock:
-            if self._local_video_encoder is not None:
-                return self._local_video_encoder
-            if self._local_video_encoder_failed:
-                return None
-            try:
-                import torch
-                if not torch.cuda.is_available():
-                    self._local_video_encoder_failed = True
-                    return None
-                from PIL import Image
-                from kis.visual import SiglipEncoder
-                encoder = SiglipEncoder(device="cuda")
-                # Warm CUDA kernels once so the first DRES video query avoids JIT latency.
-                with Image.new("RGB", (256, 256)) as dummy:
-                    encoder.encode_images([dummy])
-                self._local_video_encoder = encoder
-                logger.info("Local CUDA SiglipEncoder ready for video queries (%s).", torch.cuda.get_device_name(0))
-                return encoder
-            except Exception as exc:
-                self._local_video_encoder_failed = True
-                logger.warning("Local CUDA video encoder unavailable, falling back to school worker: %s", exc)
-                return None
-
     def warmup(self):
         """Pre-load runtime/encoders under _operation_lock and pre-create the planner."""
         try:
             with self._operation_lock:
                 self._load()
-                if self.remote_worker is None:
-                    try:
-                        if self.visual_encoder is not None and hasattr(self.visual_encoder, "encode_text"):
-                            self.visual_encoder.encode_text("warmup")
-                        if self.caption_retriever is not None and hasattr(self.caption_retriever, "encode_query"):
-                            self.caption_retriever.encode_query("warmup")
-                    except Exception as exc:
-                        logger.warning("Background warm-up dummy encode failed: %s", exc)
+                try:
+                    self.visual_encoder.encode_text("warmup")
+                    self.caption_retriever.encode_query("warmup")
+                except Exception as exc:
+                    logger.warning("Background warm-up dummy encode failed: %s", exc)
         except Exception as exc:
             logger.warning("Background warm-up runtime load failed: %s", exc)
-        if self.remote_worker is not None:
-            self._get_local_video_encoder()
         try:
             query_api = load_query_api_config()
             if query_api.configured:
@@ -523,9 +437,6 @@ class SearchService:
         ocr_config = self.runtime_config.ocr if ocr_region is None else replace(self.runtime_config.ocr, region=ocr_region)
         if self.runtime_config.ocr_format == "public_json" and ocr_config.mode != "off":
             self.ocr_retriever.validate_config(ocr_config)
-        if self.runtime_config.ocr_format == "school_snapshot" and ocr_config.mode != "off":
-            from kis.public_ocr import PublicOCRRetriever
-            PublicOCRRetriever.validate_config(self.ocr_retriever, ocr_config)
         return ocr_config
 
     def _plan_text_query(self, raw_query, llm=None, ocr_text=None):
@@ -630,34 +541,6 @@ class SearchService:
                 structured_query["ocr_text"] = ocr_text.strip()
                 structured_query["needs_ocr"] = True
         diagnostics = {}
-        if self.remote_worker is not None:
-            rpc_started = perf_counter()
-            remote_result = self.remote_worker.retrieve(
-                structured_query, temporal=temporal, ocr_region=ocr_region,
-                limit=None if self.vlm_enabled else WEB_RESULT_LIMIT)
-            rpc_seconds = perf_counter() - rpc_started
-            diagnostics = remote_result["diagnostics"]
-            diagnostics["query_planner"] = planner_info
-            stages = diagnostics.setdefault("stage_seconds", {})
-            # OCR may overlap retrieval streams: summing CPU stages would
-            # double-count that work. New workers provide measured wall time.
-            stages["remote_transport_overhead"] = max(0.0, rpc_seconds - diagnostics.get(
-                'retrieval_wall_seconds', sum(stages.values())))
-            rerank_started = perf_counter()
-            budget = min(WEB_LLM_LIMIT, self.profile.rerank_top_k) if rerank_top_k is None else min(WEB_LLM_LIMIT, rerank_top_k)
-            results = rerank_candidates_with_vlm(
-                remote_result["candidates"], structured_query["raw_query"],
-                self.vlm_reranker if budget else None, self.object_lookup, top_k=budget,
-                vlm_weight=0.5, verified_first=self.profile.policy.verified_first,
-                image_source=self.image_source,
-                base_score_field="text_ranking_score" if self.runtime_config.text_reranker.mode == "rerank" else "score",
-                ocr_query=structured_query)[:WEB_RESULT_LIMIT]
-            if self.remote_worker.transport_failed:
-                raise RuntimeError("School worker connection failed during image reranking; search not completed")
-            require_frame_count(results, WEB_RESULT_LIMIT)
-            stages.update(vlm=perf_counter() - rerank_started, runtime_load=load_seconds, query_planning=planner_seconds)
-            diagnostics["vlm_batch"] = self._vlm_batch_stats() if budget else {}
-            return results, structured_query, diagnostics, query_api
         results = solve_kis(
             structured_query=structured_query,
             visual_retriever=self.visual_retriever,
@@ -688,158 +571,94 @@ class SearchService:
         diagnostics["query_planner"] = planner_info
         return results, structured_query, diagnostics, query_api
 
-    def search_video(self, data, *, official=False, description="", hint_text=""):
-        if not isinstance(description, str) or len(description) > MAX_VIDEO_DESCRIPTION_CHARS:
-            raise ValueError("Text bổ sung cho video không được quá 2000 ký tự")
-        description = description.strip()
-        if not isinstance(hint_text, str) or len(hint_text) > MAX_QUERY_TEXT_CHARS:
-            raise ValueError("Text đề DRES vượt giới hạn")
-        hint_text = hint_text.strip()
-        text_query = "\n".join(part for part in (hint_text[:MAX_QUERY_TEXT_CHARS], description) if part)
-        if text_query and not official:
-            raise ValueError("Text bổ sung chỉ dùng với video đề DRES chính thức")
-        if len(text_query) > MAX_QUERY_CHARS:
-            raise ValueError("Tổng text đề DRES và text bổ sung không được quá 8000 ký tự; hãy rút ngắn text bổ sung")
+    def _media_vector(self, data, kind):
+        """Pooled query vector and metadata; a repeated upload skips decoding. Caller holds _operation_lock."""
+        key = (kind, hashlib.sha256(data).hexdigest())
+        stages = {"decode": 0.0, "runtime_load": 0.0, "encode": 0.0}
+        cached = self._media_vector_cache.get(key)
+        if cached is None:
+            started = perf_counter()
+            with (decode_image_query if kind == "image" else decode_video_query)(data) as query:
+                stages["decode"] = perf_counter() - started
+                started = perf_counter()
+                try:
+                    self._load()
+                except Exception as exc:
+                    logger.exception("Cannot initialize media search runtime")
+                    raise RuntimeError("Search unavailable; check Docker/Milvus, caption artifacts and model cache") from exc
+                stages["runtime_load"] = perf_counter() - started
+                started = perf_counter()
+                cached = (pool_images(query.images, self.visual_encoder), dict(query.metadata))
+                stages["encode"] = perf_counter() - started
+            self._media_vector_cache[key] = cached
+            while len(self._media_vector_cache) > MEDIA_VECTOR_CACHE_SIZE:
+                self._media_vector_cache.popitem(last=False)
+        self._media_vector_cache.move_to_end(key)
+        return cached[0], cached[1], stages
+
+    def search_media(self, data, kind, text=""):
+        """Search by an image or a video, optionally fused with the full text pipeline."""
+        if kind not in {"image", "video"}:
+            raise ValueError("Media kind must be image or video")
+        if not isinstance(data, bytes) or not data:
+            raise ValueError(f"Choose a nonempty {kind} file")
+        if not isinstance(text, str) or len(text) > MAX_MEDIA_TEXT_CHARS:
+            raise ValueError(f"Text must not exceed {MAX_MEDIA_TEXT_CHARS} characters")
+        text = text.strip()
         started_at = perf_counter()
         structured_query, diagnostics, query_api = None, {}, None
-        text_seconds = fusion_seconds = 0.0
-        video_hash = hashlib.sha256(data).hexdigest() if isinstance(data, (bytes, bytearray)) else ""
+        media_pool = {}
         with self._operation_lock:
-            cached_entry = None
-            base_cache_key = (video_hash, bool(official)) if (video_hash and _video_cache_enabled()) else None
-            if base_cache_key is not None and self.state == "ready":
-                video_encoder = self.visual_encoder
-                if self.remote_worker is not None and self.visual_encoder is self.remote_worker:
-                    local_gpu_encoder = self._get_local_video_encoder()
-                    if local_gpu_encoder is not None:
-                        video_encoder = local_gpu_encoder
-                cache_key = (*base_cache_key, id(video_encoder))
-                with self._video_vector_cache_lock:
-                    cached = self._video_vector_cache.get(cache_key)
-                    if cached is not None:
-                        self._video_vector_cache.move_to_end(cache_key)
-                        cached_entry = (cached[0].copy(), dict(cached[1]))
-            video_pool = {}
-            if cached_entry is not None:
-                cached_vector, video = cached_entry
-                decode_seconds = load_seconds = 0.0
-                retrieval_started = perf_counter()
-                results = retrieve_video_query(None, video_encoder,
-                    self.visual_retriever, self.caption_retriever, top_k=WEB_RESULT_LIMIT,
-                    require_full_results=True, pool_diagnostics=video_pool,
-                    pooled_vector=cached_vector)
-                retrieval_seconds = perf_counter() - retrieval_started
-                video["vector_cache_hit"] = True
-            else:
-                decode_started = perf_counter()
-                decoder = decode_video_query(data, official=True) if official else decode_video_query(data)
-                with decoder as clip:
-                    decode_seconds = perf_counter() - decode_started
-                    try:
-                        load_started = perf_counter()
-                        self._load()
-                        load_seconds = perf_counter() - load_started
-                    except Exception as exc:
-                        logger.exception("Cannot initialize video search runtime")
-                        raise RuntimeError("Video search unavailable; check Docker/Milvus, caption artifacts and model cache") from exc
-                    video_encoder = self.visual_encoder
-                    if self.remote_worker is not None and self.visual_encoder is self.remote_worker:
-                        local_gpu_encoder = self._get_local_video_encoder()
-                        if local_gpu_encoder is not None:
-                            video_encoder = local_gpu_encoder
-                    retrieval_started = perf_counter()
-                    pooled_out = {}
-                    results = retrieve_video_query(clip.images, video_encoder,
-                        self.visual_retriever, self.caption_retriever, top_k=WEB_RESULT_LIMIT,
-                        require_full_results=True, pool_diagnostics=video_pool,
-                        pooled_vector_out=pooled_out)
-                    retrieval_seconds = perf_counter() - retrieval_started
-                    video = dict(clip.metadata)
-                    video["vector_cache_hit"] = False
-                    if base_cache_key is not None and "vector" in pooled_out:
-                        cache_key = (*base_cache_key, id(video_encoder))
-                        with self._video_vector_cache_lock:
-                            self._video_vector_cache[cache_key] = (pooled_out["vector"].copy(), dict(clip.metadata))
-                            self._video_vector_cache.move_to_end(cache_key)
-                            while len(self._video_vector_cache) > _VIDEO_VECTOR_CACHE_MAXSIZE:
-                                self._video_vector_cache.popitem(last=False)
-            video["encoder_device"] = getattr(video_encoder, "device", "remote_worker")
-            if text_query:
-                text_started = perf_counter()
-                text_results, structured_query, diagnostics, query_api = self._retrieve_text(
-                    text_query, rerank_top_k=0)
-                text_seconds = perf_counter() - text_started
-                fusion_started = perf_counter()
-                results = fuse_video_text_results(text_results, results, top_k=WEB_RESULT_LIMIT)
-                fusion_seconds = perf_counter() - fusion_started
-                # Video-only fused candidates may not be in the text pool.
-                # Attach OCR AFTER 70/30 fusion, BEFORE the sole Qwen pass.
-                if (self.remote_worker is not None and self.runtime_config.ocr_format == "school_snapshot"
-                        and self.runtime_config.ocr.mode == "retrieve"):
-                    evidence_started = perf_counter()
-                    diagnostics.setdefault("ocr", {})["post_fusion_evidence"] = self.remote_worker.attach_ocr(
-                        results[:WEB_LLM_LIMIT])
-                    diagnostics["ocr"]["post_fusion_evidence_rpc_seconds"] = perf_counter() - evidence_started
-            rerank_started = perf_counter()
-            if text_query:
+            vector, media, stages = self._media_vector(data, kind)
+            started = perf_counter()
+            results = retrieve_media_query(vector, self.visual_retriever, self.caption_retriever,
+                                           top_k=WEB_RESULT_LIMIT, pool_diagnostics=media_pool)
+            stages["visual"] = perf_counter() - started
+            if text:
+                started = perf_counter()
+                text_results, structured_query, diagnostics, query_api = self._retrieve_text(text, rerank_top_k=0)
+                stages["text_pipeline"] = perf_counter() - started
+                results = fuse_text_media_results(text_results, results, top_k=WEB_RESULT_LIMIT)
+                started = perf_counter()
                 if self.vlm_enabled and self.vlm_reranker is not None:
-                    results = rerank_candidates_with_vlm(results, text_query, self.vlm_reranker,
+                    results = rerank_candidates_with_vlm(results, text, self.vlm_reranker,
                         self.object_lookup, top_k=WEB_LLM_LIMIT, image_source=self.image_source)
                 else:
                     for candidate in results:
                         candidate["vlm_status"] = "disabled"
-            rerank_seconds = perf_counter() - rerank_started
-            if self.remote_worker is not None and self.remote_worker.transport_failed:
-                raise RuntimeError("School worker connection failed during video search; search not completed")
+                stages["vlm"] = perf_counter() - started
             resolver = self.image_source.reference if self.image_source is not None else None
             serialized = serialize_search_results(results, self.object_lookup, image_resolver=resolver)
             require_frame_count(serialized, WEB_RESULT_LIMIT)
             temporal_results = serialize_search_results(
                 diagnostics.get("temporal_results", []), self.object_lookup, image_resolver=resolver)
-            scored_count = sum(item["vlm_status"] == "reranked" and item["vlm_score"] is not None for item in serialized)
-            guidance_status = ("not_requested" if not text_query else "disabled" if not self.vlm_enabled
-                               or self.vlm_reranker is None else "reranked" if scored_count else "no_valid_scores")
-        guidance = {"status": guidance_status,
-                    "role": "full_text_pipeline_and_video_rank_fusion",
-                    "retrieval_changed": bool(text_query),
-                    "text_fusion": {"enabled": bool(text_query),
-                                    "mode": "weighted_rrf" if text_query else "not_requested",
-                                    "k": 60 if text_query else None,
-                                    "text_weight": VIDEO_TEXT_WEIGHT if text_query else 0.0,
-                                    "video_weight": 1 - VIDEO_TEXT_WEIGHT if text_query else 1.0,
-                                    "text_query_chars": len(text_query)}}
+        not_applicable = {"status": "not_applicable", "reason": "media_query"}
         return {
-            "input_type": "video", "query_id": "v_" + hashlib.sha256(
-                data + (b"\0" + text_query.encode() if text_query else b"")).hexdigest()[:12],
-            "raw_query": text_query,
-            "query_variants": structured_query["query_variants"] if structured_query else [], "video_query": video,
-            "supplemental_description": description, "hint_text": hint_text,
-            "combined_text_query": text_query,
-            "video_text_guidance": guidance,
+            "input_type": kind,
+            "query_id": "m_" + hashlib.sha256(data + b"\0" + text.encode()).hexdigest()[:12],
+            "raw_query": text,
+            "query_variants": structured_query["query_variants"] if structured_query else [],
+            "media": media,
             "elapsed_seconds": round(perf_counter() - started_at, 2),
-            "vlm_enabled": bool(text_query and self.vlm_enabled),
-            "retrieval_profile": "video_full_text_rrf_0.7" if text_query else "video_visual",
-            "text_retrieval_profile": self.profile.name if text_query else None,
-            "result_limit": WEB_RESULT_LIMIT, "llm_scoring_limit": WEB_LLM_LIMIT if text_query else 0,
-            "result_pool": {"status": "complete", "target": WEB_RESULT_LIMIT, "returned": len(serialized),
-                            "video_expansion": video_pool, "text": diagnostics.get("result_pool")},
-            "llm_scored_count": scored_count,
-            "caption_artifact_root": str(self.caption_artifact_root),
-            "video_groups": list(self.video_groups), "caption_backend": "internvl_dense_v3",
+            "vlm_enabled": bool(text and self.vlm_enabled),
+            "result_limit": WEB_RESULT_LIMIT,
+            "llm_scoring_limit": WEB_LLM_LIMIT if text else 0,
+            "llm_scored_count": sum(item["vlm_status"] == "reranked" and item["vlm_score"] is not None for item in serialized),
+            "retrieval_profile": self.profile.name if text else "visual",
+            "video_groups": list(self.video_groups),
             "query_api": ({"provider": query_api.provider, "protocol": query_api.protocol, "model": query_api.model}
-                           if query_api else None),
+                          if query_api else None),
             "query_planner": diagnostics.get("query_planner"),
-            "fusion_method": ("video_text_pipeline_weighted_rrf" if text_query else "visual_mean_pool")
-                              + ("+text_vlm_rerank" if scored_count else ""),
-            "stage_seconds": {"video_decode": decode_seconds, "visual": retrieval_seconds,
-                              "runtime_load": load_seconds, "text_pipeline": text_seconds,
-                              "hybrid_fusion": fusion_seconds, "vlm": rerank_seconds},
+            "fusion_method": "text_media_weighted_rrf" if text else "visual_mean_pool",
+            "text_weight": TEXT_WEIGHT if text else 0.0,
+            "stage_seconds": stages,
             "text_stage_seconds": diagnostics.get("stage_seconds", {}),
-            "vlm_batch": self._vlm_batch_stats() if text_query else {},
-            "temporal": diagnostics.get("temporal", {"status": "not_applicable", "reason": "video_appearance_query"}),
+            "vlm_batch": self._vlm_batch_stats() if text else {},
+            "temporal": diagnostics.get("temporal", not_applicable),
             "temporal_results": temporal_results,
-            "ocr": diagnostics.get("ocr", {"status": "not_applicable", "reason": "video_appearance_query"}),
-            "text_reranker": diagnostics.get("text_reranker", {"status": "not_applicable", "reason": "video_appearance_query"}),
+            "result_pool": {"media": media_pool, "text": diagnostics.get("result_pool")},
+            "ocr": diagnostics.get("ocr", not_applicable),
+            "text_reranker": diagnostics.get("text_reranker", not_applicable),
             "results": serialized,
         }
 
@@ -853,7 +672,6 @@ async def _lifespan(_app):
 service = SearchService()
 app = FastAPI(title="KIS Framefinder", version="1.0.0", lifespan=_lifespan)
 app.mount("/assets", StaticFiles(directory=WEB_DIR), name="assets")
-app.include_router(create_dres_router(lambda: service.video_groups, search_service_provider=lambda: service))
 
 
 @app.get("/", include_in_schema=False)
@@ -912,67 +730,66 @@ async def api_similar(request: SimilarRequest):
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@app.post("/api/search/video", openapi_extra={
-    "requestBody": {"required": True, "content": {
-        "application/octet-stream": {"schema": {"type": "string", "format": "binary"}},
-        "video/mp4": {"schema": {"type": "string", "format": "binary"}},
-    }},
-})
-async def api_search_video(request: Request):
+async def _read_upload(request, kind, mime_types, max_bytes):
     """Raw binary upload: no multipart dependency or persistent upload directory."""
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    if content_type not in VIDEO_MIME_TYPES:
-        raise HTTPException(status_code=415, detail="Send raw video bytes with a video Content-Type or application/octet-stream")
+    if content_type not in mime_types:
+        raise HTTPException(status_code=415, detail=f"Send raw {kind} bytes with a supported {kind} Content-Type")
+    too_large = HTTPException(status_code=413, detail=f"The {kind} file must not exceed {max_bytes // (1024 * 1024)} MiB")
     content_length = request.headers.get("content-length")
     if content_length is not None:
         if not content_length.isascii() or not content_length.isdigit():
             raise HTTPException(status_code=400, detail="Invalid Content-Length")
-        if int(content_length) > MAX_VIDEO_BYTES:
-            raise HTTPException(status_code=413, detail="Video file must not exceed 20 MiB")
+        if int(content_length) > max_bytes:
+            raise too_large
     upload = bytearray()
     async for chunk in request.stream():
-        if len(upload) + len(chunk) > MAX_VIDEO_BYTES:
-            raise HTTPException(status_code=413, detail="Video file must not exceed 20 MiB")
+        if len(upload) + len(chunk) > max_bytes:
+            raise too_large
         upload.extend(chunk)
     if not upload:
-        raise HTTPException(status_code=422, detail="Choose a nonempty video file")
-    data = bytes(upload)
-    del upload
+        raise HTTPException(status_code=422, detail=f"Choose a nonempty {kind} file")
+    return bytes(upload)
+
+
+async def _search_media(request, kind, text, mime_types, max_bytes):
+    data = await _read_upload(request, kind, mime_types, max_bytes)
     try:
-        return await run_in_threadpool(service.search_video, data)
+        return await run_in_threadpool(service.search_media, data, kind, text)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        logger.exception("Video search failed")
-        raise HTTPException(status_code=500, detail="Video search failed; check server logs") from exc
+        logger.exception("%s search failed", kind)
+        raise HTTPException(status_code=500, detail=f"The {kind} search failed; check server logs") from exc
 
 
-@app.get("/api/keyframes/{video_id}", include_in_schema=False)
-def api_keyframes(video_id: str):
-    # Mapping rows for stepping the DRES selection to neighbouring keyframes.
-    if not VIDEO_ID_PATTERN.fullmatch(video_id) or video_id.split("_")[0] not in service.video_groups:
-        raise HTTPException(status_code=404, detail="Video not found")
-    try:
-        mapping = load_frame_mapping(video_id)
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise HTTPException(status_code=404, detail="Video not found") from exc
-    return {"video_id": video_id, "keyframes": [{"image_number": n, "frame_id": mapping[n]} for n in sorted(mapping)]}
+def _binary_body(*mime_types):
+    schema = {"schema": {"type": "string", "format": "binary"}}
+    return {"requestBody": {"required": True, "content": {mime: schema for mime in mime_types}}}
+
+
+@app.post("/api/search/image", openapi_extra=_binary_body("image/jpeg", "image/png", "image/webp"))
+async def api_search_image(request: Request, text: str = Query(default="", max_length=MAX_MEDIA_TEXT_CHARS)):
+    return await _search_media(request, "image", text, IMAGE_MIME_TYPES, MAX_IMAGE_BYTES)
+
+
+@app.post("/api/search/video", openapi_extra=_binary_body("video/mp4", "application/octet-stream"))
+async def api_search_video(request: Request, text: str = Query(default="", max_length=MAX_MEDIA_TEXT_CHARS)):
+    return await _search_media(request, "video", text, VIDEO_MIME_TYPES, MAX_VIDEO_BYTES)
 
 
 @app.get("/api/images/{video_id}/{image_number}", include_in_schema=False)
-def api_image(video_id: str, image_number: int, size: Literal["full", "thumb"] = "full"):
-    # Keyframes never change: let the browser keep them instead of refetching through the tunnel.
+def api_image(video_id: str, image_number: int):
+    # Keyframes never change: let the browser keep them.
     headers = {"Cache-Control": "private, max-age=86400, immutable"}
     if (not VIDEO_ID_PATTERN.fullmatch(video_id) or video_id.split("_")[0] not in service.video_groups
             or image_number < 0 or image_number not in mapped_keyframes(video_id)):
         raise HTTPException(status_code=404, detail="Image not found")
     if service.image_source is not None:
         try:
-            # Thumbnails only matter over the tunnel; other sources serve the keyframe itself.
-            read_thumbnail = getattr(service.image_source, "read_thumbnail", None) if size == "thumb" else None
-            data, mime = (read_thumbnail or service.image_source.read)(video_id, image_number)
+            data, mime = service.image_source.read(video_id, image_number)
             return Response(content=data, media_type=mime, headers=headers)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Image not found") from exc

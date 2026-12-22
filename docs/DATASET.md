@@ -52,8 +52,7 @@ làm loader từ chối. Việc dọn repo không di chuyển dataset đang ho�
 - **`pts_time`:** thời gian theo giây từ mapping nguồn.
 - **`fps`:** tốc độ khung hình ghi trong mapping.
 
-DRES sử dụng video ID và thời gian; hệ thống lấy timestamp từ mapping gốc và
-chuyển giây sang mili-giây theo quy trình nộp. Không suy frame/time từ tên ảnh
+Timestamp lấy từ mapping gốc. Không suy frame/time từ tên ảnh
 hoặc caption, không thay CSV để khớp một kết quả dự đoán.
 
 ## Ràng buộc nhất quán

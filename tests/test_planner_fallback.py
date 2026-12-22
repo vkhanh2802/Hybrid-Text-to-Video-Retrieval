@@ -107,8 +107,8 @@ class PlannerFallbackTest(unittest.TestCase):
     def test_cli_uses_stateless_endpoint_without_shell_or_forwarded_credentials(self):
         response = SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
             "data": {"text": json.dumps(api_generated_query())}}))
-        env = {"PATH": "safe-path", "GROQ_API_KEY": "groq-secret", "KIS_WORKER_TOKEN": "worker-secret",
-               "DRES_SESSION": "dres-secret", "OPENAI_API_KEY": "other-secret"}
+        env = {"PATH": "safe-path", "GROQ_API_KEY": "groq-secret", "KIS_DRIVE_FOLDER_ID": "folder-id",
+               "GEMINI_API_KEY": "gemini-secret", "OPENAI_API_KEY": "other-secret"}
         with patch.dict("os.environ", env, clear=True), patch.object(Path, "is_file", return_value=True), \
                 patch("kis.planner_fallback.subprocess.run", return_value=response) as run:
             result = create_structured_query("full input", output_path=None, generator=OpenCodeQueryStructurer(self.fallback))

@@ -60,4 +60,3 @@ venv/
 /.claude/
 /.impeccable/
 /kis-kaggle-code.zip
-/scripts/legacy/*.log
