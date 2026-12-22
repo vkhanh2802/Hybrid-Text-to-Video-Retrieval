@@ -1,6 +1,6 @@
 # KIS Framefinder
 
-[![tests](https://github.com/vkhanh2802/KISBranche/actions/workflows/tests.yml/badge.svg)](https://github.com/vkhanh2802/KISBranche/actions/workflows/tests.yml)
+[![tests](https://github.com/vkhanh2802/Hybrid-Text-to-Video-Retrieval/actions/workflows/tests.yml/badge.svg)](https://github.com/vkhanh2802/Hybrid-Text-to-Video-Retrieval/actions/workflows/tests.yml)
 
 [Tiếng Việt](README.vi.md)
 

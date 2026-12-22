@@ -15,7 +15,7 @@ dynamic = ["dependencies"]
 test = ["httpx"]
 
 [project.urls]
-Repository = "https://github.com/vkhanh2802/KISBranche"
+Repository = "https://github.com/vkhanh2802/Hybrid-Text-to-Video-Retrieval"
 
 [tool.setuptools]
 packages = ["kis", "tools", "tools.legacy"]

@@ -24,7 +24,7 @@ mã như `L01_V001`; cấu hình hiện tại hỗ trợ các nhóm **L01–L24*
 ## Cấu trúc dự án
 
 ```text
-KISBranche/
+Hybrid-Text-to-Video-Retrieval/
 ├── kis/                    # Planner, truy hồi, ranking, web API, DRES
 ├── web/                    # Giao diện HTML / CSS / JavaScript
 ├── config/                 # Model manifest, pipeline và cấu hình mẫu
