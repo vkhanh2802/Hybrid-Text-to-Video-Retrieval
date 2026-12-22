@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+from collections import OrderedDict
 import csv
 import hashlib
 from dataclasses import dataclass, field
@@ -126,6 +127,8 @@ class DRESClient:
         self._session = ""
         self._hint_key = None
         self._hint_sequence = []
+        self._media_cache = OrderedDict()
+        self._media_cache_maxsize = 16
         if session:
             self.set_session(session)
         self.opener = opener or build_opener(_ReachableHTTPSHandler(context=_api_ssl_context()), _NoRedirect())
@@ -300,6 +303,17 @@ class DRESClient:
             raise DRESError("Media chưa được phát hoặc không còn trong đề hiện tại", 404)
         element = self._hint_sequence[index]
         mime = "video/mp4" if item["type"] == "VIDEO" else "image/jpeg"
+        cache_key = (
+            snapshot.get("evaluation_id"),
+            snapshot.get("task_template_id"),
+            task_id,
+            index,
+            element.get("contentUrl") or "",
+        )
+        cached = self._media_cache.get(cache_key)
+        if cached is not None:
+            self._media_cache.move_to_end(cache_key)
+            return cached
         if element.get("contentUrl"):
             # Do not fetch arbitrary URLs, forward credentials to another host, or expose URL tokens.
             if not isinstance(element["contentUrl"], str):
@@ -320,6 +334,7 @@ class DRESClient:
             if (state.get("taskId") != task_id or state.get("taskTemplateId") != snapshot["task_template_id"]
                     or state.get("taskStatus") != "RUNNING" or state.get("evaluationStatus") != "ACTIVE"):
                 self._hint_key, self._hint_sequence = None, []
+                self._media_cache.clear()
                 raise DRESError("Task đã đổi khi tải media; không phát đề cũ", 409)
         else:
             encoded = element.get("content", "")
@@ -331,6 +346,10 @@ class DRESClient:
                 raise DRESError("Media đề không đúng base64") from None
         if not raw or len(raw) > MAX_HINT_MEDIA_BYTES:
             raise DRESError("Media đề rỗng hoặc vượt giới hạn")
+        self._media_cache[cache_key] = (raw, mime)
+        self._media_cache.move_to_end(cache_key)
+        while len(self._media_cache) > self._media_cache_maxsize:
+            self._media_cache.popitem(last=False)
         return raw, mime
 
     def submit(self, run_id, payload):

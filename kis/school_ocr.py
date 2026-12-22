@@ -8,9 +8,11 @@ from collections import Counter
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 
 from kis.ocr import contains_literal, normalize_text
 from kis.paths import resolve_video_artifact, video_group
@@ -190,16 +192,22 @@ class SchoolOCRSnapshot:
         self.db.executemany("INSERT INTO ocr_fts VALUES (?,?,?)", [(normalize_text(r["ocr_text"]), vid, n)
                               for (vid, n), r in self.records.items() if r["status"] == "ok" and (vid, n) in self.bindings])
         self.db.execute("PRAGMA query_only=ON")
+        self._searchable_records = sum(r["status"] == "ok" and key in self.bindings for key, r in self.records.items())
+        self._last_checked_at = time.monotonic()
+        self._recheck_seconds = max(0.0, float(os.environ.get("KIS_OCR_RECHECK_SECONDS", "0") or 0.0))
         self.last_error = None
 
     def _check(self):
         # Hash a handful of consolidated blobs + CSVs, not 45k tiny files. Same
         # size/restored mtime cannot conceal mutations of consumed assets.
+        if self._recheck_seconds > 0 and (time.monotonic() - self._last_checked_at) < self._recheck_seconds:
+            return
         try:
             for path, expected in self.assets.items():
                 checked_path(path)
                 if digest(path) != expected:
                     raise ValueError("OCR snapshot changed; restart with a validated build")
+            self._last_checked_at = time.monotonic()
         except (OSError, ValueError) as exc:
             self.last_error = type(exc).__name__
             raise
@@ -210,7 +218,7 @@ class SchoolOCRSnapshot:
                 "provenance": "UNVERIFIED_public_OCR_no_image_SHA_or_engine", "build_id": self.manifest_sha256,
                 "covered_groups": self.covered_groups, "records": len(self.records),
                 "bound_records": len(self.records) - self.excluded_alias_records,
-                "searchable_records": sum(r['status'] == 'ok' and key in self.bindings for key, r in self.records.items()),
+                "searchable_records": self._searchable_records,
                 "excluded_ambiguous_keyframes": self.excluded_alias_records,
                 "missing_groups": [g for g in self.video_groups if g not in self.covered_groups],
                 "capabilities": {"confidence": False, "regions": False, "image_sha256": False},

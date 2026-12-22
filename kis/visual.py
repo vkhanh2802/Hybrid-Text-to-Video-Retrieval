@@ -1,4 +1,6 @@
+from collections import OrderedDict
 import json
+import threading
 
 import numpy as np
 
@@ -10,6 +12,8 @@ MILVUS_URI = "http://localhost:19530"
 # One collection per visual model; the old SigLIP collection stays untouched.
 COLLECTION_NAME = VISUAL_CONFIG["milvus_collection"]
 EMBEDDING_DIM = int(VISUAL_CONFIG["dimension"])
+_TEXT_CACHE_MAXSIZE = 1024
+_CACHE_INIT_LOCK = threading.Lock()
 
 
 class SiglipEncoder:
@@ -22,6 +26,9 @@ class SiglipEncoder:
 
         self.device = device
         self.torch = torch
+        self._text_cache = OrderedDict()
+        self._text_cache_lock = threading.Lock()
+        self._text_cache_maxsize = _TEXT_CACHE_MAXSIZE
         print(f"[*] Loading SigLIP on {device}...")
         # Same files/loader as tools/embed_siglip2.py, so query and corpus vectors match.
         snapshot = snapshot_download(repo_id=VISUAL_CONFIG["hf_repo"], revision=VISUAL_CONFIG["hf_revision"],
@@ -33,11 +40,59 @@ class SiglipEncoder:
         self.model.eval()
         print("[*] SigLIP loaded.")
 
+    def _text_cache_state(self):
+        cache = self.__dict__.get("_text_cache")
+        lock = self.__dict__.get("_text_cache_lock")
+        if cache is None or lock is None:
+            with _CACHE_INIT_LOCK:
+                cache = self.__dict__.setdefault("_text_cache", OrderedDict())
+                lock = self.__dict__.setdefault("_text_cache_lock", threading.Lock())
+                self.__dict__.setdefault("_text_cache_maxsize", _TEXT_CACHE_MAXSIZE)
+        return cache, lock, self.__dict__.get("_text_cache_maxsize", _TEXT_CACHE_MAXSIZE)
+
+    def encode_texts(self, texts):
+        texts = list(texts)
+        if not texts:
+            return np.empty((0, EMBEDDING_DIM), dtype="float32")
+        cache, lock, maxsize = self._text_cache_state()
+        hits = {}
+        missing_order = []
+        missing_seen = set()
+        with lock:
+            for text in texts:
+                if text in hits or text in missing_seen:
+                    continue
+                cached = cache.get(text)
+                if cached is not None:
+                    cache.move_to_end(text)
+                    hits[text] = cached.copy()
+                else:
+                    missing_seen.add(text)
+                    missing_order.append(text)
+        if missing_order:
+            tokens = self.tokenizer(missing_order).to(self.device)
+            with self.torch.inference_mode():
+                vectors = self.model.encode_text(tokens)
+            encoded = np.asarray(vectors.cpu().numpy(), dtype="float32")
+            if encoded.ndim == 1:
+                encoded = encoded.reshape(1, -1)
+            for text, vec in zip(missing_order, encoded):
+                hits[text] = vec
+            if maxsize > 0:
+                with lock:
+                    for text, vec in zip(missing_order, encoded):
+                        cache[text] = vec.copy()
+                        cache.move_to_end(text)
+                    while len(cache) > maxsize:
+                        cache.popitem(last=False)
+        dim = next(iter(hits.values())).shape[0]
+        output = np.empty((len(texts), dim), dtype="float32")
+        for i, text in enumerate(texts):
+            output[i] = hits[text]
+        return output
+
     def encode_text(self, text):
-        tokens = self.tokenizer([text]).to(self.device)
-        with self.torch.no_grad():
-            vector = self.model.encode_text(tokens)
-        return vector.cpu().numpy().astype("float32")[0]
+        return self.encode_texts([text])[0]
 
     def encode_images(self, images):
         if not images:

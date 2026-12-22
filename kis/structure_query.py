@@ -1,4 +1,5 @@
 import argparse
+from collections import OrderedDict
 from copy import deepcopy
 import hashlib
 import json
@@ -7,10 +8,11 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 from kis.artifact_io import atomic_write_json
 from kis.config import QUERY_STRUCTURING_CONFIG
-from kis.llm import HTTPQueryStructurer, QueryAPIConfig, QueryAPIError, QueryOutputError, load_query_api_config, parse_query_json
+from kis.llm import HTTPQueryStructurer, QueryAPIConfig, QueryAPIError, QueryOutputError, THINKING_LEVELS, load_query_api_config, parse_query_json
 from kis.paths import KIS_ROOT
 
 MAX_QUERY_CHARS = 8000
@@ -432,6 +434,30 @@ def normalize_structured_query(raw_query, query_id, generated):
     return result
 
 
+_GEMINI_3_THINKING_LEVELS = {
+    "off": "minimal",
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+}
+_GEMINI_25_THINKING_BUDGETS = {
+    "off": 0,
+    "minimal": 0,
+    "low": 1024,
+    "medium": 4096,
+    "high": 8192,
+}
+_PLANNER_CACHE_MAXSIZE = 256
+_PLANNER_CACHE = OrderedDict()
+_PLANNER_CACHE_LOCK = threading.Lock()
+
+
+def clear_planner_cache():
+    with _PLANNER_CACHE_LOCK:
+        _PLANNER_CACHE.clear()
+
+
 class GeminiQueryStructurer:
     # Gemini answers "503 UNAVAILABLE: high demand" to ~1 in 5 calls at busy times; a short
     # retry almost always succeeds and is faster than the OpenCode fallback (~8 s).
@@ -439,7 +465,8 @@ class GeminiQueryStructurer:
     RETRY_DELAYS = (0.5, 1.5)
 
     def __init__(self, api_key=None, model=None, client=None, base_url=None,
-                 timeout_seconds=60, max_tokens=4096, temperature=0.2, response_format="auto"):
+                 timeout_seconds=60, max_tokens=4096, temperature=0.2, response_format="auto",
+                 thinking="low"):
         api_key = api_key or os.environ.get("GEMINI_API_KEY")
         if client is None and not api_key:
             raise RuntimeError("Missing GEMINI_API_KEY environment variable")
@@ -458,11 +485,48 @@ class GeminiQueryStructurer:
         self.model = model or (QUERY_STRUCTURING_CONFIG["model"] if QUERY_STRUCTURING_CONFIG["provider"] == "gemini" else "gemini-3.1-flash-lite")
         self.max_tokens, self.temperature = max_tokens, temperature
         self.response_format = response_format
+        thinking_value = "low" if thinking is None else str(thinking).strip().lower()
+        if thinking_value not in THINKING_LEVELS:
+            raise ValueError("thinking must be default, off, minimal, low, medium or high")
+        self.thinking = thinking_value
+        self._disable_thinking_config = False
         self._api_key = api_key
 
     def close(self):
         if hasattr(self.client, "close"):
             self.client.close()
+
+    def _build_thinking_config(self, types):
+        if self._disable_thinking_config or self.thinking == "default":
+            return None
+        normalized = (self.model or "").strip().lower().removeprefix("models/")
+        # Flash-lite models default to no/minimal thinking and "low" would slow them down.
+        effective = "minimal" if "flash-lite" in normalized and self.thinking == "low" else self.thinking
+        if normalized.startswith("gemini-3") or normalized.startswith("gemini-flash"):
+            level = _GEMINI_3_THINKING_LEVELS.get(effective)
+            if level is not None:
+                return types.ThinkingConfig(thinking_level=level)
+        elif normalized.startswith("gemini-2.5"):
+            budget = _GEMINI_25_THINKING_BUDGETS.get(effective)
+            if budget is not None:
+                return types.ThinkingConfig(thinking_budget=budget)
+        return None
+
+    def _build_generate_config(self, types, instruction, schema, include_thinking=True):
+        kwargs = {
+            "system_instruction": instruction,
+            "temperature": self.temperature,
+            "max_output_tokens": self.max_tokens,
+            "response_mime_type": None if self.response_format == "text" else "application/json",
+            "response_json_schema": schema,
+        }
+        used_thinking = False
+        if include_thinking and not self._disable_thinking_config:
+            thinking_config = self._build_thinking_config(types)
+            if thinking_config is not None:
+                kwargs["thinking_config"] = thinking_config
+                used_thinking = True
+        return types.GenerateContentConfig(**kwargs), used_thinking
 
     def generate(self, query):
         try:
@@ -478,17 +542,41 @@ class GeminiQueryStructurer:
             instruction += "\nReturn only JSON matching this schema:\n" + json.dumps(QUERY_RESPONSE_SCHEMA)
         for attempt in range(len(self.RETRY_DELAYS) + 1):
             try:
-                response = self.client.models.generate_content(
-                    model=self.model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=instruction,
-                        temperature=self.temperature,
-                        max_output_tokens=self.max_tokens,
-                        response_mime_type=None if self.response_format == "text" else "application/json",
-                        response_json_schema=schema,
-                    ),
-                )
+                used_thinking = False
+                try:
+                    gen_config, used_thinking = self._build_generate_config(
+                        types, instruction, schema, include_thinking=True,
+                    )
+                except (TypeError, AttributeError, ValueError):
+                    if self._disable_thinking_config or self.thinking == "default":
+                        raise
+                    self._disable_thinking_config = True
+                    gen_config, used_thinking = self._build_generate_config(
+                        types, instruction, schema, include_thinking=False,
+                    )
+                try:
+                    response = self.client.models.generate_content(
+                        model=self.model,
+                        contents=prompt,
+                        config=gen_config,
+                    )
+                except Exception as exc:
+                    is_thinking_400 = (
+                        getattr(exc, "code", None) == 400
+                        and "thinking" in str(exc).lower()
+                    )
+                    is_sdk_reject = isinstance(exc, (TypeError, AttributeError, ValueError)) and getattr(exc, "code", None) is None
+                    if not used_thinking or not (is_thinking_400 or is_sdk_reject):
+                        raise
+                    self._disable_thinking_config = True
+                    gen_config, _ = self._build_generate_config(
+                        types, instruction, schema, include_thinking=False,
+                    )
+                    response = self.client.models.generate_content(
+                        model=self.model,
+                        contents=prompt,
+                        config=gen_config,
+                    )
                 break
             except Exception as exc:
                 if getattr(exc, "code", None) in self.RETRYABLE_STATUS and attempt < len(self.RETRY_DELAYS):
@@ -512,6 +600,7 @@ def create_query_structurer(config=None, **overrides):
             api_key=config.api_key, model=config.model, base_url=config.base_url,
             timeout_seconds=config.timeout_seconds, max_tokens=config.max_tokens,
             temperature=config.temperature, response_format=config.response_format,
+            thinking=config.thinking,
         )
         generator.config = config
         return generator
@@ -527,7 +616,50 @@ def create_structured_query(
     query = validate_raw_query(query)
     query_id = validate_query_id(query_id or default_query_id(query))
     generator = generator or create_query_structurer()
-    configured_api = isinstance(getattr(generator, "config", None), QueryAPIConfig)
+    config = getattr(generator, "config", None)
+    configured_api = isinstance(config, QueryAPIConfig)
+    cache_enabled = (
+        configured_api
+        and os.environ.get("KIS_PLANNER_CACHE", "1").strip().lower() not in {"0", "false", "no", "off"}
+    )
+    cache_key = None
+    if cache_enabled:
+        config_digest = hashlib.sha256(
+            json.dumps(
+                [
+                    getattr(config, "api_key", None),
+                    getattr(config, "headers", None),
+                    getattr(config, "extra_body", None),
+                    getattr(config, "max_tokens", None),
+                ],
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        cache_key = (
+            query,
+            query_id,
+            config.provider,
+            config.protocol,
+            config.model,
+            config.base_url,
+            config.temperature,
+            config.response_format,
+            config.thinking,
+            config_digest,
+        )
+        with _PLANNER_CACHE_LOCK:
+            cached = _PLANNER_CACHE.get(cache_key)
+            if cached is not None:
+                _PLANNER_CACHE.move_to_end(cache_key)
+                structured_query = deepcopy(cached)
+            else:
+                structured_query = None
+        if structured_query is not None:
+            if output_path is not None:
+                atomic_write_json(Path(output_path), structured_query)
+            return structured_query
+
     generated, last_error = None, None
 
     def normalize_response(value):
@@ -554,6 +686,13 @@ def create_structured_query(
             if attempt == 1:
                 raise RuntimeError(f"Groq could not produce a valid structured query after 2 attempts: {exc}") from None
             last_error = exc
+    if cache_key is not None:
+        stored = deepcopy(structured_query)
+        with _PLANNER_CACHE_LOCK:
+            _PLANNER_CACHE[cache_key] = stored
+            _PLANNER_CACHE.move_to_end(cache_key)
+            while len(_PLANNER_CACHE) > _PLANNER_CACHE_MAXSIZE:
+                _PLANNER_CACHE.popitem(last=False)
     if output_path is not None:
         atomic_write_json(Path(output_path), structured_query)
     return structured_query

@@ -55,7 +55,7 @@ try {
         $port = [int]$settings.remote_port
         # Worker venv on the school host; older settings files predate the "python" key.
         $workerPython = if ($settings.python) { [string]$settings.python } else { '$HOME/KISBranche/.venv/bin/python' }
-        $workerEnv = 'PYTHONPATH=$R/source CUDA_VISIBLE_DEVICES= HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 TOKENIZERS_PARALLELISM=false FAISS_OPT_LEVEL=generic'
+        $workerEnv = 'PYTHONPATH=$R/source CUDA_VISIBLE_DEVICES= HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 TOKENIZERS_PARALLELISM=false FAISS_OPT_LEVEL=generic KIS_OCR_RECHECK_SECONDS=300'
         if ($null -ne $settings.ocr_format) {
             $weight = ([double]$settings.ocr_weight).ToString([System.Globalization.CultureInfo]::InvariantCulture)
             $workerEnv += " KIS_OCR_FORMAT=$($settings.ocr_format) KIS_OCR_MODE=$($settings.ocr_mode) KIS_OCR_ROOT=$($settings.ocr_root) KIS_OCR_MANIFEST_SHA256=$($settings.ocr_manifest_sha256) KIS_OCR_WEIGHT=$weight"

@@ -1,18 +1,37 @@
 """Lexical and semantic search over the same versioned caption corpus."""
 
+from collections import OrderedDict
 import json
 from pathlib import Path
 import re
+import threading
 import unicodedata
 
-import faiss
+try:
+    import faiss
+except ModuleNotFoundError:  # pragma: no cover - optional in lightweight test envs
+    faiss = None
 import numpy as np
-from rank_bm25 import BM25Okapi
-from sentence_transformers import SentenceTransformer
+try:
+    from rank_bm25 import BM25Okapi
+except ModuleNotFoundError:  # pragma: no cover - optional in lightweight test envs
+    BM25Okapi = None
+try:
+    from sentence_transformers import SentenceTransformer
+except ModuleNotFoundError:  # pragma: no cover - optional in lightweight test envs
+    SentenceTransformer = None
 
 from kis.caption_schema import validate_caption_manifest
 from kis.config import CAPTION_CONFIG
 from kis.paths import DATASET_ROOT, MAX_VIDEO_GROUP, resolve_video_artifact, video_group
+
+_QUERY_CACHE_MAXSIZE = 1024
+_CACHE_INIT_LOCK = threading.Lock()
+
+
+def _optional_method(obj, name):
+    method = getattr(obj, name, None) if obj is not None else None
+    return method if callable(method) else None
 
 
 def tokenize_caption(text, mode="unicode"):
@@ -26,6 +45,8 @@ def tokenize_caption(text, mode="unicode"):
 
 class BM25Retriever:
     def __init__(self, caption_data, tokenizer_mode="legacy"):
+        if BM25Okapi is None:
+            raise ModuleNotFoundError("No module named 'rank_bm25'")
         self.caption_data = caption_data
         self.tokenizer_mode = tokenizer_mode
         self.corpus_tokens = [tokenize_caption(item.get("retrieval_text", ""), tokenizer_mode) for item in caption_data]
@@ -153,6 +174,8 @@ class CaptionRetriever:
         self.caption_data, self.mapping = [], []
         self.index = None
         loaded_paths = []
+        if faiss is None:
+            raise ModuleNotFoundError("No module named 'faiss'")
         for vid, paths in paths_by_video.items():
             captions = self._load_json_list(paths[0], "Caption artifact")
             mapped = self._load_json_list(paths[1], "Caption mapping")
@@ -176,37 +199,144 @@ class CaptionRetriever:
             setattr(self, attribute, loaded_paths[0][position] if single_video else [paths[position] for paths in loaded_paths])
         self._caption_by_identity = {(item["video_id"], int(item["frame_id"])): item for item in self.caption_data}
         self._caption_position = {(item["video_id"], int(item["frame_id"])): i for i, item in enumerate(self.caption_data)}
+        self._query_cache = OrderedDict()
+        self._query_cache_lock = threading.Lock()
+        self._query_cache_maxsize = _QUERY_CACHE_MAXSIZE
+        if SentenceTransformer is None:
+            raise ModuleNotFoundError("No module named 'sentence_transformers'")
         self.model = SentenceTransformer(CAPTION_CONFIG["model"], revision=CAPTION_CONFIG["revision"], device="cpu")
         print(f"[Caption] Loaded {self.index.ntotal} caption vectors")
+
+    def _query_cache_state(self):
+        cache = self.__dict__.get("_query_cache")
+        lock = self.__dict__.get("_query_cache_lock")
+        if cache is None or lock is None:
+            with _CACHE_INIT_LOCK:
+                cache = self.__dict__.setdefault("_query_cache", OrderedDict())
+                lock = self.__dict__.setdefault("_query_cache_lock", threading.Lock())
+                self.__dict__.setdefault("_query_cache_maxsize", _QUERY_CACHE_MAXSIZE)
+        return cache, lock, self.__dict__.get("_query_cache_maxsize", _QUERY_CACHE_MAXSIZE)
 
     def get_caption(self, video_id, frame_id):
         return self._caption_by_identity.get((video_id, int(frame_id)))
 
+    def encode_queries(self, queries):
+        queries = list(queries)
+        if not queries:
+            index = getattr(self, "index", None)
+            dim = int(index.d) if getattr(index, "d", None) is not None else int(CAPTION_CONFIG["dimension"])
+            return np.empty((0, dim), dtype=np.float32)
+        cache, lock, maxsize = self._query_cache_state()
+        hits = {}
+        missing_order = []
+        missing_seen = set()
+        with lock:
+            for query in queries:
+                if query in hits or query in missing_seen:
+                    continue
+                cached = cache.get(query)
+                if cached is not None:
+                    cache.move_to_end(query)
+                    hits[query] = cached.copy()
+                else:
+                    missing_seen.add(query)
+                    missing_order.append(query)
+        if missing_order:
+            encoded = np.asarray(
+                self.model.encode(missing_order, convert_to_numpy=True, normalize_embeddings=True),
+                dtype=np.float32,
+            )
+            if encoded.ndim == 1:
+                encoded = encoded.reshape(1, -1)
+            for query, vec in zip(missing_order, encoded):
+                hits[query] = vec
+            if maxsize > 0:
+                with lock:
+                    for query, vec in zip(missing_order, encoded):
+                        cache[query] = vec.copy()
+                        cache.move_to_end(query)
+                    while len(cache) > maxsize:
+                        cache.popitem(last=False)
+        dim = next(iter(hits.values())).shape[0]
+        output = np.empty((len(queries), dim), dtype=np.float32)
+        for i, query in enumerate(queries):
+            output[i] = hits[query]
+        return output
+
     def encode_query(self, query):
-        return self.model.encode([query], convert_to_numpy=True, normalize_embeddings=True).astype(np.float32)
+        return self.encode_queries([query])
+
+    def _reconstruct_frame_vectors(self, frames):
+        positions = self._caption_position
+        selected = [(i, positions[(frame["video_id"], int(frame["frame_id"]))]) for i, frame in enumerate(frames)
+                    if (frame["video_id"], int(frame["frame_id"])) in positions]
+        if not selected:
+            return np.empty(0, dtype=np.int64), None
+        checked = [(int(frames[i]["keyframe_n"]), pos) for i, pos in selected if frames[i].get("keyframe_n") is not None]
+        if checked:
+            frame_kns = np.fromiter((kn for kn, _ in checked), dtype=np.int64, count=len(checked))
+            caption_kns = np.fromiter(
+                (int(self.caption_data[pos]["keyframe_n"]) for _, pos in checked),
+                dtype=np.int64,
+                count=len(checked),
+            )
+            if np.any(frame_kns != caption_kns):
+                raise ValueError("Caption/local mapping identity mismatch")
+        frame_indices = np.fromiter((i for i, _ in selected), dtype=np.int64, count=len(selected))
+        pos_array = np.ascontiguousarray(
+            np.fromiter((pos for _, pos in selected), dtype=np.int64, count=len(selected)),
+            dtype=np.int64,
+        )
+        reconstruct_batch = _optional_method(self.index, "reconstruct_batch")
+        vectors = None
+        if reconstruct_batch is not None:
+            try:
+                vectors = np.asarray(reconstruct_batch(pos_array), dtype=np.float32)
+            except (AttributeError, NotImplementedError):
+                vectors = None
+        if vectors is None:
+            vectors = np.asarray([self.index.reconstruct(int(pos)) for pos in pos_array], dtype=np.float32)
+        if vectors.ndim == 1:
+            vectors = vectors.reshape(1, -1)
+        return frame_indices, vectors
 
     def score_frames(self, query, frames, query_vector=None):
         """Exact local cosine scores; missing captions stay unknown (NaN)."""
         scores = np.full(len(frames), np.nan, dtype=np.float32)
-        query_vector = self.encode_query(query)[0] if query_vector is None else query_vector
-        positions = self._caption_position
-        selected = [(i, positions[(frame["video_id"], int(frame["frame_id"]))]) for i, frame in enumerate(frames)
-                    if (frame["video_id"], int(frame["frame_id"])) in positions]
-        if selected:
-            for i, position in selected:
-                if (frames[i].get("keyframe_n") is not None
-                        and int(frames[i]["keyframe_n"]) != int(self.caption_data[position]["keyframe_n"])):
-                    raise ValueError("Caption/local mapping identity mismatch")
-            vectors = np.asarray([self.index.reconstruct(position) for _, position in selected], dtype=np.float32)
-            scores[[i for i, _ in selected]] = vectors @ query_vector
+        if query_vector is None:
+            qv = self.encode_query(query)[0]
+        else:
+            qv = np.asarray(query_vector, dtype=np.float32)
+            if qv.ndim == 2 and qv.shape[0] == 1:
+                qv = qv[0]
+        frame_indices, vectors = self._reconstruct_frame_vectors(frames)
+        if vectors is not None:
+            scores[frame_indices] = vectors @ qv
         return scores
 
-    def search(self, query, top_k=50):
-        if top_k <= 0:
-            raise ValueError("top_k must be positive")
-        scores, ids = self.index.search(self.encode_query(query), min(top_k, self.index.ntotal))
+    def score_frames_many(self, actions, frames, query_vectors=None):
+        """Exact local cosine scores for multiple actions; reconstructs frame vectors once."""
+        actions = list(actions)
+        scores = np.full((len(actions), len(frames)), np.nan, dtype=np.float32)
+        if not actions:
+            return scores
+        if query_vectors is None:
+            q_matrix = self.encode_queries(actions)
+        else:
+            q_matrix = np.asarray(query_vectors, dtype=np.float32)
+            if q_matrix.ndim == 1:
+                q_matrix = q_matrix.reshape(1, -1)
+        if len(q_matrix) != len(actions):
+            raise ValueError("Query vector count does not match action count")
+        frame_indices, vectors = self._reconstruct_frame_vectors(frames)
+        if vectors is not None:
+            scores[:, frame_indices] = q_matrix @ vectors.T
+        return scores
+
+    def _build_search_rows(self, score_row, id_row):
         results = []
-        for score, idx in zip(scores[0], ids[0]):
+        for score, idx in zip(score_row, id_row):
+            idx = int(idx)
             if idx < 0 or idx >= len(self.mapping):
                 continue
             item, caption = self.mapping[idx], self.caption_data[idx]
@@ -215,6 +345,35 @@ class CaptionRetriever:
             result.update({key: item[key] for key in ("keyframe_n", "image_path") if item.get(key) is not None})
             results.append(result)
         return results
+
+    def search(self, query, top_k=50, query_vector=None):
+        if top_k <= 0:
+            raise ValueError("top_k must be positive")
+        if query_vector is None:
+            vector = self.encode_query(query)
+        else:
+            vector = np.asarray(query_vector, dtype=np.float32)
+            if vector.ndim == 1:
+                vector = vector.reshape(1, -1)
+            vector = np.ascontiguousarray(vector, dtype=np.float32)
+        k = min(top_k, self.index.ntotal)
+        if k <= 0:
+            return []
+        scores, ids = self.index.search(vector, k)
+        return self._build_search_rows(scores[0], ids[0])
+
+    def search_many(self, queries, top_k=50):
+        if top_k <= 0:
+            raise ValueError("top_k must be positive")
+        queries = list(queries)
+        if not queries:
+            return []
+        vectors = np.ascontiguousarray(self.encode_queries(queries), dtype=np.float32)
+        k = min(top_k, self.index.ntotal)
+        if k <= 0:
+            return [[] for _ in queries]
+        scores, ids = self.index.search(vectors, k)
+        return [self._build_search_rows(score_row, id_row) for score_row, id_row in zip(scores, ids)]
 
     def search_with_text(self, query, top_k=20):
         return [{key: item[key] for key in ("video_id", "frame_id", "score", "retrieval_text")}

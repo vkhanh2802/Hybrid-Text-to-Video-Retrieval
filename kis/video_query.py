@@ -1,5 +1,6 @@
 """Bounded short-video queries using the existing SigLIP image embedding space."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ DRES_MAX_VIDEO_SECONDS = 60.0
 DRES_MAX_VIDEO_BYTES = 24 * 1024 * 1024
 SAMPLE_FPS = 2
 MAX_SAMPLE_FRAMES = 6
+FAST_SEEK_MIN_SECONDS = 6.0
 SAMPLE_SIZE = 256
 MAX_FRAME_PIXELS = 3840 * 2160
 MAX_VIDEO_FPS = 120
@@ -164,16 +166,43 @@ def decode_video_query(data, *, official=False):
             metadata = (_video_metadata(probe, min_seconds=0.1, max_seconds=DRES_MAX_VIDEO_SECONDS)
                         if official else _video_metadata(probe))
             sample_fps = min(SAMPLE_FPS, MAX_SAMPLE_FRAMES / metadata["duration_seconds"]) if official else SAMPLE_FPS
-            raw = _run_media_tool([
-                shutil.which("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin",
-                *input_options, "-threads", "1", "-max_pixels", str(MAX_FRAME_PIXELS),
-                "-i", str(path), "-map", "0:v:0", "-an", "-sn", "-dn",
-                "-vf", f"fps={sample_fps},scale={SAMPLE_SIZE}:{SAMPLE_SIZE}:force_original_aspect_ratio=increase,crop={SAMPLE_SIZE}:{SAMPLE_SIZE}",
-                # One extra sample detects a falsely short duration; never silently trim.
-                "-frames:v", str(MAX_SAMPLE_FRAMES + 1), "-threads", "1",
-                "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
-            ])
-        frame_bytes = SAMPLE_SIZE * SAMPLE_SIZE * 3
+            frame_bytes = SAMPLE_SIZE * SAMPLE_SIZE * 3
+            ffmpeg_bin = shutil.which("ffmpeg")
+            scale_crop = (
+                f"scale={SAMPLE_SIZE}:{SAMPLE_SIZE}:force_original_aspect_ratio=increase,"
+                f"crop={SAMPLE_SIZE}:{SAMPLE_SIZE}"
+            )
+            raw = None
+            if official and metadata["duration_seconds"] > FAST_SEEK_MIN_SECONDS:
+                duration = metadata["duration_seconds"]
+                timestamps = [(i + 0.5) * duration / MAX_SAMPLE_FRAMES for i in range(MAX_SAMPLE_FRAMES)]
+
+                def _seek_frame(ts):
+                    return _run_media_tool([
+                        ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin",
+                        *input_options, "-threads", "2", "-max_pixels", str(MAX_FRAME_PIXELS),
+                        "-ss", f"{ts:.3f}", "-i", str(path), "-map", "0:v:0", "-an", "-sn", "-dn",
+                        "-vf", scale_crop, "-frames:v", "1", "-threads", "2",
+                        "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+                    ])
+
+                try:
+                    with ThreadPoolExecutor(max_workers=MAX_SAMPLE_FRAMES) as pool:
+                        chunks = list(pool.map(_seek_frame, timestamps))
+                    if len(chunks) == MAX_SAMPLE_FRAMES and all(len(c) == frame_bytes for c in chunks):
+                        raw = b"".join(chunks)
+                except ValueError:
+                    raw = None
+            if raw is None:
+                raw = _run_media_tool([
+                    ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin",
+                    *input_options, "-threads", "4", "-max_pixels", str(MAX_FRAME_PIXELS),
+                    "-i", str(path), "-map", "0:v:0", "-an", "-sn", "-dn",
+                    "-vf", f"fps={sample_fps},{scale_crop}",
+                    # One extra sample detects a falsely short duration; never silently trim.
+                    "-frames:v", str(MAX_SAMPLE_FRAMES + 1), "-threads", "4",
+                    "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+                ])
         count, remainder = divmod(len(raw), frame_bytes)
         if not count or remainder:
             raise ValueError("Video has no complete decodable frames")
@@ -192,23 +221,10 @@ def decode_video_query(data, *, official=False):
             image.close()
 
 
-def retrieve_video_query(images, encoder, retriever, caption_retriever, *, top_k=20,
-                         text_query="", text_weight=VIDEO_TEXT_WEIGHT,
-                         require_full_results=False, pool_diagnostics=None):
-    """Video appearance query, optionally fused with a text embedding.
-
-    The text side uses the same SigLIP space, so a weighted sum stays meaningful.
-    Captions hydrate display metadata and never become a text query.
-    The DRES service uses the video-only form here, then fuses the full text
-    pipeline's ranked results with fuse_video_text_results instead.
-    """
-    if not images or len(images) > MAX_SAMPLE_FRAMES or top_k <= 0:
+def pool_video_images(images, encoder):
+    """Encode sampled video frames and return the L2-normalized mean-pooled vector."""
+    if not images or len(images) > MAX_SAMPLE_FRAMES:
         raise ValueError("Invalid video sample count or retrieval limit")
-    if not isinstance(text_query, str) or not isinstance(text_weight, (int, float)) or not 0 <= text_weight <= 1:
-        raise ValueError("Invalid video text query or fusion weight")
-    text_query = text_query.strip()
-    if not text_query and text_weight != VIDEO_TEXT_WEIGHT:
-        text_weight = VIDEO_TEXT_WEIGHT
     vectors = np.asarray(encoder.encode_images(images), dtype=np.float32)
     if vectors.shape != (len(images), int(VISUAL_CONFIG["dimension"])) or not np.isfinite(vectors).all():
         raise RuntimeError("Image encoder returned invalid video query embeddings")
@@ -219,7 +235,45 @@ def retrieve_video_query(images, encoder, retriever, caption_retriever, *, top_k
     norm = np.linalg.norm(pooled)
     if not np.isfinite(norm) or norm <= np.finfo(np.float32).eps:
         raise RuntimeError("Cannot pool the video's image embeddings")
-    combined = pooled / norm
+    return (pooled / norm).astype(np.float32, copy=False)
+
+
+def retrieve_video_query(images, encoder, retriever, caption_retriever, *, top_k=20,
+                         text_query="", text_weight=VIDEO_TEXT_WEIGHT,
+                         require_full_results=False, pool_diagnostics=None,
+                         pooled_vector=None, pooled_vector_out=None):
+    """Video appearance query, optionally fused with a text embedding.
+
+    The text side uses the same SigLIP space, so a weighted sum stays meaningful.
+    Captions hydrate display metadata and never become a text query.
+    The DRES service uses the video-only form here, then fuses the full text
+    pipeline's ranked results with fuse_video_text_results instead.
+    """
+    if pooled_vector is None and (not images or len(images) > MAX_SAMPLE_FRAMES):
+        raise ValueError("Invalid video sample count or retrieval limit")
+    if top_k <= 0:
+        raise ValueError("Invalid video sample count or retrieval limit")
+    if not isinstance(text_query, str) or not isinstance(text_weight, (int, float)) or not 0 <= text_weight <= 1:
+        raise ValueError("Invalid video text query or fusion weight")
+    text_query = text_query.strip()
+    if not text_query and text_weight != VIDEO_TEXT_WEIGHT:
+        text_weight = VIDEO_TEXT_WEIGHT
+    hits = None
+    video_search_fn = getattr(retriever, "video_search", None) if (pooled_vector is None and encoder is retriever and not text_query) else None
+    if callable(video_search_fn):
+        hits, combined = video_search_fn(images, top_k=top_k)
+        combined = np.asarray(combined, dtype=np.float32)
+        if combined.shape != (int(VISUAL_CONFIG["dimension"]),) or not np.isfinite(combined).all():
+            raise RuntimeError("Video search returned an invalid pooled embedding")
+    else:
+        if pooled_vector is not None:
+            combined = np.asarray(pooled_vector, dtype=np.float32)
+            if combined.shape != (int(VISUAL_CONFIG["dimension"]),) or not np.isfinite(combined).all():
+                raise RuntimeError("Cached video query embedding is invalid")
+        else:
+            combined = pool_video_images(images, encoder)
+    if pooled_vector_out is not None:
+        pooled_vector_out["vector"] = combined.copy()
     if text_query:
         text_vector = np.asarray(encoder.encode_text(text_query), dtype=np.float32)
         if text_vector.shape != (int(VISUAL_CONFIG["dimension"]),) or not np.isfinite(text_vector).all():
@@ -232,7 +286,8 @@ def retrieve_video_query(images, encoder, retriever, caption_retriever, *, top_k
         if not np.isfinite(combined_norm) or combined_norm <= np.finfo(np.float32).eps:
             raise RuntimeError("Cannot fuse the video and text query embeddings")
         combined = combined / combined_norm
-    hits = retriever.search(combined, top_k=top_k)
+    if hits is None:
+        hits = retriever.search(combined, top_k=top_k)
     if require_full_results:
         hits, info = complete_frame_pool(hits,
             lambda depth: retriever.search(combined, top_k=depth), target=top_k, initial_k=top_k)

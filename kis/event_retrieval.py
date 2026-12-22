@@ -11,6 +11,15 @@ from kis.paths import video_csv_path, video_clip_path
 from kis.candidate_pool import select_candidate_videos
 from kis.condition_evidence import apply_condition_evidence, caption_for_frame, check_conditions
 from kis.temporal import align_events, evidence_scores
+from kis.text import _optional_method
+
+
+def _stack_vectors(vectors):
+    if isinstance(vectors, np.ndarray):
+        return vectors
+    if vectors and all(isinstance(vector, np.ndarray) for vector in vectors):
+        return np.stack(vectors)
+    return vectors
 
 
 def _unit_vectors(values):
@@ -27,7 +36,7 @@ class LocalEventScorer:
         self._semantic_queries = {}
 
     @staticmethod
-    @lru_cache(maxsize=2)
+    @lru_cache(maxsize=64)
     def _video_data(video_id):
         with video_csv_path(video_id).open(encoding="utf-8", newline="") as file:
             reader = csv.DictReader(file)
@@ -64,12 +73,24 @@ class LocalEventScorer:
         if vectors is not None and frames:
             visual = _unit_vectors(query_vectors) @ _unit_vectors(vectors[positions]).T
         semantic = None
-        score_frames = getattr(self.captions, "score_frames", None)
-        if score_frames is not None and frames:
-            for action in actions:
-                if action not in self._semantic_queries:
-                    self._semantic_queries[action] = self.captions.encode_query(action)[0]
-            semantic = np.asarray([score_frames(action, frames, query_vector=self._semantic_queries[action]) for action in actions])
+        score_frames_many = _optional_method(self.captions, "score_frames_many")
+        score_frames = _optional_method(self.captions, "score_frames")
+        if (score_frames_many is not None or score_frames is not None) and frames:
+            missing = list(dict.fromkeys(action for action in actions if action not in self._semantic_queries))
+            if missing:
+                encode_queries = _optional_method(self.captions, "encode_queries")
+                if encode_queries is not None:
+                    encoded = encode_queries(missing)
+                    for action, vector in zip(missing, encoded):
+                        self._semantic_queries[action] = vector
+                else:
+                    for action in missing:
+                        self._semantic_queries[action] = self.captions.encode_query(action)[0]
+            if score_frames_many is not None:
+                q_vecs = _stack_vectors([self._semantic_queries[action] for action in actions])
+                semantic = np.asarray(score_frames_many(actions, frames, q_vecs), dtype=np.float32)
+            else:
+                semantic = np.asarray([score_frames(action, frames, query_vector=self._semantic_queries[action]) for action in actions])
         shape = (len(actions), len(frames))
         scores, supported = evidence_scores(visual, semantic, shape, self.config)
         supported, condition_stats = apply_condition_evidence(
@@ -90,12 +111,29 @@ def retrieve_event_segments(plan, visual, encoder, bm25, captions, config, diagn
                             ocr_hits=None, ocr_weight=0.5):
     started = perf_counter()
     actions = plan.actions
-    vectors = [encoder.encode_text(action) for action in actions]
+    encode_texts = _optional_method(encoder, "encode_texts")
+    if encode_texts is not None:
+        vectors = encode_texts(actions)
+    else:
+        vectors = [encoder.encode_text(action) for action in actions]
+    visual_search_many = _optional_method(visual, "search_many")
+    if visual_search_many is not None:
+        visual_hits_list = visual_search_many(_stack_vectors(vectors), top_k=config.event_top_k) if actions else []
+    else:
+        visual_hits_list = [visual.search(vector, top_k=config.event_top_k) for vector in vectors]
+    semantic_search_many = _optional_method(captions, "search_many")
+    if semantic_search_many is not None:
+        semantic_hits_list = semantic_search_many(actions, top_k=config.event_top_k) if actions else []
+    else:
+        encode_queries = _optional_method(captions, "encode_queries")
+        if encode_queries is not None and actions:
+            encode_queries(actions)
+        semantic_hits_list = [captions.search(action, top_k=config.event_top_k) for action in actions]
     event_hits = []
-    for event_index, (action, vector) in enumerate(zip(actions, vectors)):
-        hits = {"visual": visual.search(vector, top_k=config.event_top_k),
+    for event_index, action in enumerate(actions):
+        hits = {"visual": visual_hits_list[event_index],
                 "bm25": bm25.search_bm25(action, top_k=config.event_top_k),
-                 "semantic": captions.search(action, top_k=config.event_top_k)}
+                "semantic": semantic_hits_list[event_index]}
         if ocr_hits and ocr_hits.get(event_index):
             hits["ocr"] = ocr_hits[event_index]
         event_hits.append({"action": action, "streams": hits})

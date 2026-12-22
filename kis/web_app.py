@@ -1,3 +1,5 @@
+from collections import OrderedDict
+from contextlib import asynccontextmanager
 import csv
 import hashlib
 import logging
@@ -9,7 +11,7 @@ from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
-from threading import Lock
+from threading import Lock, Thread
 from time import perf_counter
 
 from fastapi import FastAPI, HTTPException, Request
@@ -248,9 +250,35 @@ class LazyVLMReranker:
         return self.model.score(image_path, query, caption=caption)
 
 
+def _warmup_enabled():
+    return os.environ.get("KIS_WARMUP", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _local_video_encoder_mode():
+    value = os.environ.get("KIS_LOCAL_VIDEO_ENCODER", "auto").strip().lower()
+    if value in {"0", "false", "no", "off"}:
+        return "off"
+    if value in {"1", "true", "yes", "on", "cuda"}:
+        return "on"
+    return "auto"
+
+
+def _video_cache_enabled():
+    return os.environ.get("KIS_VIDEO_CACHE", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+_VIDEO_VECTOR_CACHE_MAXSIZE = 32
+
+
 class SearchService:
     def __init__(self):
         self._operation_lock = Lock()
+        self._planner_lock = Lock()
+        self._local_video_encoder_lock = Lock()
+        self._local_video_encoder = None
+        self._local_video_encoder_failed = False
+        self._video_vector_cache = OrderedDict()
+        self._video_vector_cache_lock = Lock()
         self.state = "cold"
         self.last_error = None
         self.runtime_config = load_runtime_config()
@@ -423,11 +451,129 @@ class SearchService:
                 "elapsed_seconds": round(perf_counter() - started_at, 2), "vlm_enabled": False,
                 "result_limit": SIMILAR_RESULT_LIMIT, "temporal_results": [], "results": serialized}
 
+    def _get_local_video_encoder(self):
+        """Optionally load local CUDA SiglipEncoder on the laptop for fast video-query encoding."""
+        if self.remote_worker is None or self._local_video_encoder_failed:
+            return None
+        if _local_video_encoder_mode() == "off":
+            return None
+        if self._local_video_encoder is not None:
+            return self._local_video_encoder
+        with self._local_video_encoder_lock:
+            if self._local_video_encoder is not None:
+                return self._local_video_encoder
+            if self._local_video_encoder_failed:
+                return None
+            try:
+                import torch
+                if not torch.cuda.is_available():
+                    self._local_video_encoder_failed = True
+                    return None
+                from PIL import Image
+                from kis.visual import SiglipEncoder
+                encoder = SiglipEncoder(device="cuda")
+                # Warm CUDA kernels once so the first DRES video query avoids JIT latency.
+                with Image.new("RGB", (256, 256)) as dummy:
+                    encoder.encode_images([dummy])
+                self._local_video_encoder = encoder
+                logger.info("Local CUDA SiglipEncoder ready for video queries (%s).", torch.cuda.get_device_name(0))
+                return encoder
+            except Exception as exc:
+                self._local_video_encoder_failed = True
+                logger.warning("Local CUDA video encoder unavailable, falling back to school worker: %s", exc)
+                return None
+
+    def warmup(self):
+        """Pre-load runtime/encoders under _operation_lock and pre-create the planner."""
+        try:
+            with self._operation_lock:
+                self._load()
+                if self.remote_worker is None:
+                    try:
+                        if self.visual_encoder is not None and hasattr(self.visual_encoder, "encode_text"):
+                            self.visual_encoder.encode_text("warmup")
+                        if self.caption_retriever is not None and hasattr(self.caption_retriever, "encode_query"):
+                            self.caption_retriever.encode_query("warmup")
+                    except Exception as exc:
+                        logger.warning("Background warm-up dummy encode failed: %s", exc)
+        except Exception as exc:
+            logger.warning("Background warm-up runtime load failed: %s", exc)
+        if self.remote_worker is not None:
+            self._get_local_video_encoder()
+        try:
+            query_api = load_query_api_config()
+            if query_api.configured:
+                from kis.structure_query import create_query_structurer
+                with self._planner_lock:
+                    if self.query_structurer is None:
+                        self.query_structurer = create_query_structurer(query_api)
+        except Exception as exc:
+            logger.warning("Background warm-up planner init failed: %s", exc)
+
+    def start_warmup(self):
+        if not _warmup_enabled():
+            return None
+        thread = Thread(target=self.warmup, name="kis-warmup", daemon=True)
+        thread.start()
+        return thread
+
+    def _validate_text_request(self, ocr_text=None, ocr_region=None):
+        if ocr_text is not None and (not isinstance(ocr_text, str) or not ocr_text.strip() or len(ocr_text) > 256):
+            raise ValueError("ocr_text must be nonempty and <=256 characters")
+        ocr_config = self.runtime_config.ocr if ocr_region is None else replace(self.runtime_config.ocr, region=ocr_region)
+        if self.runtime_config.ocr_format == "public_json" and ocr_config.mode != "off":
+            self.ocr_retriever.validate_config(ocr_config)
+        if self.runtime_config.ocr_format == "school_snapshot" and ocr_config.mode != "off":
+            from kis.public_ocr import PublicOCRRetriever
+            PublicOCRRetriever.validate_config(self.ocr_retriever, ocr_config)
+        return ocr_config
+
+    def _plan_text_query(self, raw_query, llm=None, ocr_text=None):
+        from kis.structure_query import create_query_structurer
+
+        query_api = load_query_api_config(overrides=llm)
+        transient = llm is not None
+        query_structurer = None
+        if not transient:
+            with self._planner_lock:
+                query_structurer = self.query_structurer
+        if query_structurer is not None:
+            query_api = getattr(query_structurer, "config", query_api)
+
+        def primary_plan():
+            nonlocal query_structurer
+            if query_structurer is None:
+                if transient:
+                    query_structurer = create_query_structurer(query_api)
+                else:
+                    with self._planner_lock:
+                        if self.query_structurer is None:
+                            self.query_structurer = create_query_structurer(query_api)
+                        query_structurer = self.query_structurer
+            return create_structured_query(raw_query, output_path=None, generator=query_structurer)
+
+        try:
+            planner_started = perf_counter()
+            structured_query, used_api, planner_info = plan_query(
+                raw_query, query_api, primary_plan, allow_fallback=not transient)
+            query_api = used_api
+            self.last_query_planner = planner_info
+            planner_seconds = perf_counter() - planner_started
+            if ocr_text is not None:
+                structured_query["ocr_text"] = ocr_text.strip()
+                structured_query["needs_ocr"] = True
+            return structured_query, query_api, planner_info, planner_seconds
+        finally:
+            if transient and hasattr(query_structurer, "close"):
+                query_structurer.close()
+
     def search(self, raw_query, llm=None, temporal=None, ocr_text=None, ocr_region=None):
         started_at = perf_counter()
+        self._validate_text_request(ocr_text, ocr_region)
+        precomputed_plan = self._plan_text_query(raw_query, llm=llm, ocr_text=ocr_text)
         with self._operation_lock:
             results, structured_query, diagnostics, query_api = self._retrieve_text(
-                raw_query, llm, temporal, ocr_text, ocr_region)
+                raw_query, llm, temporal, ocr_text, ocr_region, precomputed_plan=precomputed_plan)
             resolver = self.image_source.reference if self.image_source is not None else None
             serialized = serialize_search_results(results, self.object_lookup, image_resolver=resolver)
             require_frame_count(serialized, WEB_RESULT_LIMIT)
@@ -462,48 +608,27 @@ class SearchService:
         }
 
     def _retrieve_text(self, raw_query, llm=None, temporal=None, ocr_text=None, ocr_region=None,
-                       *, rerank_top_k=None):
+                       *, rerank_top_k=None, precomputed_plan=None):
         """Shared text pipeline. Caller holds _operation_lock; hybrid defers VLM."""
-        if ocr_text is not None and (not isinstance(ocr_text, str) or not ocr_text.strip() or len(ocr_text) > 256):
-            raise ValueError("ocr_text must be nonempty and <=256 characters")
-        ocr_config = self.runtime_config.ocr if ocr_region is None else replace(self.runtime_config.ocr, region=ocr_region)
-        if self.runtime_config.ocr_format == "public_json" and ocr_config.mode != "off":
-            self.ocr_retriever.validate_config(ocr_config)
-        if self.runtime_config.ocr_format == "school_snapshot" and ocr_config.mode != "off":
-            from kis.public_ocr import PublicOCRRetriever
-            PublicOCRRetriever.validate_config(self.ocr_retriever, ocr_config)
-        from kis.structure_query import create_query_structurer
-
-        query_api = load_query_api_config(overrides=llm)
-        transient = llm is not None
-        query_structurer = None if transient else self.query_structurer
-        if query_structurer is not None:
-            query_api = getattr(query_structurer, "config", query_api)
-
-        def primary_plan():
-            nonlocal query_structurer
-            if query_structurer is None:
-                query_structurer = create_query_structurer(query_api)
-                if not transient:
-                    self.query_structurer = query_structurer
-            return create_structured_query(raw_query, output_path=None, generator=query_structurer)
-
-        try:
-            load_started = perf_counter()
-            self._load()
-            load_seconds = perf_counter() - load_started
-            planner_started = perf_counter()
-            structured_query, used_api, planner_info = plan_query(
-                raw_query, query_api, primary_plan, allow_fallback=not transient)
-            query_api = used_api
-            self.last_query_planner = planner_info
-            planner_seconds = perf_counter() - planner_started
+        ocr_config = self._validate_text_request(ocr_text, ocr_region)
+        load_started = perf_counter()
+        self._load()
+        load_seconds = perf_counter() - load_started
+        if precomputed_plan is None:
+            structured_query, query_api, planner_info, planner_seconds = self._plan_text_query(
+                raw_query, llm=llm, ocr_text=ocr_text)
+        else:
+            if len(precomputed_plan) == 4:
+                structured_query, query_api, planner_info, planner_seconds = precomputed_plan
+            else:
+                structured_query, query_api, planner_info = precomputed_plan
+                planner_seconds = (
+                    float(planner_info.get("primary_seconds", 0.0))
+                    + float(planner_info.get("fallback_seconds", 0.0))
+                ) if isinstance(planner_info, dict) else 0.0
             if ocr_text is not None:
                 structured_query["ocr_text"] = ocr_text.strip()
                 structured_query["needs_ocr"] = True
-        finally:
-            if transient and hasattr(query_structurer, "close"):
-                query_structurer.close()
         diagnostics = {}
         if self.remote_worker is not None:
             rpc_started = perf_counter()
@@ -578,60 +703,102 @@ class SearchService:
         started_at = perf_counter()
         structured_query, diagnostics, query_api = None, {}, None
         text_seconds = fusion_seconds = 0.0
+        video_hash = hashlib.sha256(data).hexdigest() if isinstance(data, (bytes, bytearray)) else ""
         with self._operation_lock:
-            decode_started = perf_counter()
-            decoder = decode_video_query(data, official=True) if official else decode_video_query(data)
-            with decoder as clip:
-                decode_seconds = perf_counter() - decode_started
-                try:
-                    load_started = perf_counter()
-                    self._load()
-                    load_seconds = perf_counter() - load_started
-                except Exception as exc:
-                    logger.exception("Cannot initialize video search runtime")
-                    raise RuntimeError("Video search unavailable; check Docker/Milvus, caption artifacts and model cache") from exc
+            cached_entry = None
+            base_cache_key = (video_hash, bool(official)) if (video_hash and _video_cache_enabled()) else None
+            if base_cache_key is not None and self.state == "ready":
+                video_encoder = self.visual_encoder
+                if self.remote_worker is not None and self.visual_encoder is self.remote_worker:
+                    local_gpu_encoder = self._get_local_video_encoder()
+                    if local_gpu_encoder is not None:
+                        video_encoder = local_gpu_encoder
+                cache_key = (*base_cache_key, id(video_encoder))
+                with self._video_vector_cache_lock:
+                    cached = self._video_vector_cache.get(cache_key)
+                    if cached is not None:
+                        self._video_vector_cache.move_to_end(cache_key)
+                        cached_entry = (cached[0].copy(), dict(cached[1]))
+            video_pool = {}
+            if cached_entry is not None:
+                cached_vector, video = cached_entry
+                decode_seconds = load_seconds = 0.0
                 retrieval_started = perf_counter()
-                video_pool = {}
-                results = retrieve_video_query(clip.images, self.visual_encoder,
+                results = retrieve_video_query(None, video_encoder,
                     self.visual_retriever, self.caption_retriever, top_k=WEB_RESULT_LIMIT,
-                    require_full_results=True, pool_diagnostics=video_pool)
+                    require_full_results=True, pool_diagnostics=video_pool,
+                    pooled_vector=cached_vector)
                 retrieval_seconds = perf_counter() - retrieval_started
-                if text_query:
-                    text_started = perf_counter()
-                    text_results, structured_query, diagnostics, query_api = self._retrieve_text(
-                        text_query, rerank_top_k=0)
-                    text_seconds = perf_counter() - text_started
-                    fusion_started = perf_counter()
-                    results = fuse_video_text_results(text_results, results, top_k=WEB_RESULT_LIMIT)
-                    fusion_seconds = perf_counter() - fusion_started
-                    # Video-only fused candidates may not be in the text pool.
-                    # Attach OCR AFTER 70/30 fusion, BEFORE the sole Qwen pass.
-                    if (self.remote_worker is not None and self.runtime_config.ocr_format == "school_snapshot"
-                            and self.runtime_config.ocr.mode == "retrieve"):
-                        evidence_started = perf_counter()
-                        diagnostics.setdefault("ocr", {})["post_fusion_evidence"] = self.remote_worker.attach_ocr(
-                            results[:WEB_LLM_LIMIT])
-                        diagnostics["ocr"]["post_fusion_evidence_rpc_seconds"] = perf_counter() - evidence_started
-                rerank_started = perf_counter()
-                if text_query:
-                    if self.vlm_enabled and self.vlm_reranker is not None:
-                        results = rerank_candidates_with_vlm(results, text_query, self.vlm_reranker,
-                            self.object_lookup, top_k=WEB_LLM_LIMIT, image_source=self.image_source)
-                    else:
-                        for candidate in results:
-                            candidate["vlm_status"] = "disabled"
-                rerank_seconds = perf_counter() - rerank_started
-                if self.remote_worker is not None and self.remote_worker.transport_failed:
-                    raise RuntimeError("School worker connection failed during video search; search not completed")
-                resolver = self.image_source.reference if self.image_source is not None else None
-                serialized = serialize_search_results(results, self.object_lookup, image_resolver=resolver)
-                require_frame_count(serialized, WEB_RESULT_LIMIT)
-                temporal_results = serialize_search_results(
-                    diagnostics.get("temporal_results", []), self.object_lookup, image_resolver=resolver)
-                video = dict(clip.metadata)
-                scored_count = sum(item["vlm_status"] == "reranked" and item["vlm_score"] is not None for item in serialized)
-                guidance_status = ("not_requested" if not text_query else "disabled" if not self.vlm_enabled
-                                   or self.vlm_reranker is None else "reranked" if scored_count else "no_valid_scores")
+                video["vector_cache_hit"] = True
+            else:
+                decode_started = perf_counter()
+                decoder = decode_video_query(data, official=True) if official else decode_video_query(data)
+                with decoder as clip:
+                    decode_seconds = perf_counter() - decode_started
+                    try:
+                        load_started = perf_counter()
+                        self._load()
+                        load_seconds = perf_counter() - load_started
+                    except Exception as exc:
+                        logger.exception("Cannot initialize video search runtime")
+                        raise RuntimeError("Video search unavailable; check Docker/Milvus, caption artifacts and model cache") from exc
+                    video_encoder = self.visual_encoder
+                    if self.remote_worker is not None and self.visual_encoder is self.remote_worker:
+                        local_gpu_encoder = self._get_local_video_encoder()
+                        if local_gpu_encoder is not None:
+                            video_encoder = local_gpu_encoder
+                    retrieval_started = perf_counter()
+                    pooled_out = {}
+                    results = retrieve_video_query(clip.images, video_encoder,
+                        self.visual_retriever, self.caption_retriever, top_k=WEB_RESULT_LIMIT,
+                        require_full_results=True, pool_diagnostics=video_pool,
+                        pooled_vector_out=pooled_out)
+                    retrieval_seconds = perf_counter() - retrieval_started
+                    video = dict(clip.metadata)
+                    video["vector_cache_hit"] = False
+                    if base_cache_key is not None and "vector" in pooled_out:
+                        cache_key = (*base_cache_key, id(video_encoder))
+                        with self._video_vector_cache_lock:
+                            self._video_vector_cache[cache_key] = (pooled_out["vector"].copy(), dict(clip.metadata))
+                            self._video_vector_cache.move_to_end(cache_key)
+                            while len(self._video_vector_cache) > _VIDEO_VECTOR_CACHE_MAXSIZE:
+                                self._video_vector_cache.popitem(last=False)
+            video["encoder_device"] = getattr(video_encoder, "device", "remote_worker")
+            if text_query:
+                text_started = perf_counter()
+                text_results, structured_query, diagnostics, query_api = self._retrieve_text(
+                    text_query, rerank_top_k=0)
+                text_seconds = perf_counter() - text_started
+                fusion_started = perf_counter()
+                results = fuse_video_text_results(text_results, results, top_k=WEB_RESULT_LIMIT)
+                fusion_seconds = perf_counter() - fusion_started
+                # Video-only fused candidates may not be in the text pool.
+                # Attach OCR AFTER 70/30 fusion, BEFORE the sole Qwen pass.
+                if (self.remote_worker is not None and self.runtime_config.ocr_format == "school_snapshot"
+                        and self.runtime_config.ocr.mode == "retrieve"):
+                    evidence_started = perf_counter()
+                    diagnostics.setdefault("ocr", {})["post_fusion_evidence"] = self.remote_worker.attach_ocr(
+                        results[:WEB_LLM_LIMIT])
+                    diagnostics["ocr"]["post_fusion_evidence_rpc_seconds"] = perf_counter() - evidence_started
+            rerank_started = perf_counter()
+            if text_query:
+                if self.vlm_enabled and self.vlm_reranker is not None:
+                    results = rerank_candidates_with_vlm(results, text_query, self.vlm_reranker,
+                        self.object_lookup, top_k=WEB_LLM_LIMIT, image_source=self.image_source)
+                else:
+                    for candidate in results:
+                        candidate["vlm_status"] = "disabled"
+            rerank_seconds = perf_counter() - rerank_started
+            if self.remote_worker is not None and self.remote_worker.transport_failed:
+                raise RuntimeError("School worker connection failed during video search; search not completed")
+            resolver = self.image_source.reference if self.image_source is not None else None
+            serialized = serialize_search_results(results, self.object_lookup, image_resolver=resolver)
+            require_frame_count(serialized, WEB_RESULT_LIMIT)
+            temporal_results = serialize_search_results(
+                diagnostics.get("temporal_results", []), self.object_lookup, image_resolver=resolver)
+            scored_count = sum(item["vlm_status"] == "reranked" and item["vlm_score"] is not None for item in serialized)
+            guidance_status = ("not_requested" if not text_query else "disabled" if not self.vlm_enabled
+                               or self.vlm_reranker is None else "reranked" if scored_count else "no_valid_scores")
         guidance = {"status": guidance_status,
                     "role": "full_text_pipeline_and_video_rank_fusion",
                     "retrieval_changed": bool(text_query),
@@ -677,8 +844,14 @@ class SearchService:
         }
 
 
+@asynccontextmanager
+async def _lifespan(_app):
+    service.start_warmup()
+    yield
+
+
 service = SearchService()
-app = FastAPI(title="KIS Framefinder", version="1.0.0")
+app = FastAPI(title="KIS Framefinder", version="1.0.0", lifespan=_lifespan)
 app.mount("/assets", StaticFiles(directory=WEB_DIR), name="assets")
 app.include_router(create_dres_router(lambda: service.video_groups, search_service_provider=lambda: service))
 

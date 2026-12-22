@@ -84,6 +84,7 @@ venv/
 !/tools/ingest.py
 !/tools/prepare_siglip2_bundle.py
 !/tools/structured_caption_generator.py
+!/tools/benchmark_search_latency.py
 !/tools/legacy/
 /tools/legacy/*
 !/tools/legacy/__init__.py

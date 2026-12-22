@@ -5,6 +5,8 @@ from contextlib import nullcontext, ExitStack
 import sys
 from time import perf_counter
 
+import numpy as np
+
 from kis.objects import apply_object_filter
 from kis.query_plan import build_event_plan
 from kis.temporal import TemporalConfig
@@ -14,6 +16,7 @@ from kis.ranking import (
     RetrievalPolicy, queries_for_stream, weighted_rrf, fuse_query_variants,
     finalize_vlm_ranking, static_weight_fusion_3_way,
 )
+from kis.text import _optional_method
 
 
 def console_safe_text(value, encoding=None):
@@ -21,20 +24,58 @@ def console_safe_text(value, encoding=None):
     return str(value).encode(encoding, errors="backslashreplace").decode(encoding)
 
 
+def _stack_vectors(vectors):
+    if isinstance(vectors, np.ndarray):
+        return vectors
+    if vectors and all(isinstance(vector, np.ndarray) for vector in vectors):
+        return np.stack(vectors)
+    return vectors
+
+
 def multi_query_search(query_variants, encoder, retriever, top_k=50, vector_cache=None):
     """Tìm kiếm vector FAISS (Visual/CLIP)"""
+    query_variants = list(query_variants)
     print(f"[Visual Search] {len(query_variants)} query variants")
-    all_results = []
-    for query in query_variants:
+    if not query_variants:
+        return []
+    encode_texts = _optional_method(encoder, "encode_texts")
+    if encode_texts is not None:
         if vector_cache is None:
-            vector = encoder.encode_text(query)
+            vectors = encode_texts(query_variants)
         else:
-            if query not in vector_cache:
-                vector_cache[query] = encoder.encode_text(query)
-            vector = vector_cache[query]
-        results = retriever.search(vector, top_k=top_k)
-        all_results.append(results)
-    return all_results
+            missing = list(dict.fromkeys(query for query in query_variants if query not in vector_cache))
+            if missing:
+                encoded = encode_texts(missing)
+                for query, vector in zip(missing, encoded):
+                    vector_cache[query] = vector
+            vectors = [vector_cache[query] for query in query_variants]
+    else:
+        vectors = []
+        for query in query_variants:
+            if vector_cache is None:
+                vector = encoder.encode_text(query)
+            else:
+                if query not in vector_cache:
+                    vector_cache[query] = encoder.encode_text(query)
+                vector = vector_cache[query]
+            vectors.append(vector)
+    search_many = _optional_method(retriever, "search_many")
+    if search_many is not None:
+        return search_many(_stack_vectors(vectors), top_k=top_k)
+    return [retriever.search(vector, top_k=top_k) for vector in vectors]
+
+
+def _semantic_multi_search(queries, retriever, top_k, verbose=True):
+    queries = list(queries)
+    if verbose:
+        for q in queries:
+            print(f"[Semantic Search] Query: {console_safe_text(q)}")
+    if not queries:
+        return []
+    search_many = _optional_method(retriever, "search_many")
+    if search_many is not None:
+        return search_many(queries, top_k=top_k)
+    return [retriever.search(q, top_k=top_k) for q in queries]
 
 def _resolve_candidate_image_path(candidate, object_lookup):
     stored_image_path = candidate.get("image_path")
@@ -218,6 +259,28 @@ def solve_kis(
     policy = policy or RetrievalPolicy()
     temporal_config = temporal_config or TemporalConfig()
     plan = build_event_plan(structured_query, max_events=temporal_config.max_events)
+    visual_queries = queries_for_stream(structured_query, "visual", policy)
+    semantic_queries = queries_for_stream(structured_query, "semantic", policy)
+    temporal_actions = plan.actions if temporal_config.enabled and plan.active else ()
+    visual_vectors = {}
+    visual_prime_seconds = 0.0
+    encode_texts = _optional_method(visual_encoder, "encode_texts")
+    if encode_texts is not None:
+        visual_prime = list(dict.fromkeys([*visual_queries, *temporal_actions]))
+        if visual_prime:
+            prime_started = perf_counter()
+            primed_visual = encode_texts(visual_prime)
+            visual_prime_seconds = perf_counter() - prime_started
+            for query, vector in zip(visual_prime, primed_visual):
+                visual_vectors[query] = vector
+    semantic_prime_seconds = 0.0
+    encode_queries = _optional_method(text_semantic_retriever, "encode_queries")
+    if encode_queries is not None:
+        semantic_prime = list(dict.fromkeys([*semantic_queries, *temporal_actions]))
+        if semantic_prime:
+            prime_started = perf_counter()
+            encode_queries(semantic_prime)
+            semantic_prime_seconds = perf_counter() - prime_started
     # Temporal OCR seeds are needed before event retrieval; ordinary frame
     # retrieval can overlap OCR CPU I/O/FTS with visual/BM25/semantic work.
     if ocr_future is not None and temporal_config.enabled and plan.active:
@@ -273,16 +336,15 @@ def solve_kis(
     vlm_query = raw_query or query_variants[0]
 
     # 2. Luồng 1: Visual Search (SigLIP/CLIP)
-    visual_vectors = {}
     visual_multi = multi_query_search(
-        queries_for_stream(structured_query, "visual", policy),
+        visual_queries,
         visual_encoder,
         visual_retriever,
         top_k=retrieval_top_k,
         vector_cache=visual_vectors,
     )
     visual_results = fuse_query_variants(visual_multi, policy)
-    visual_seconds = perf_counter() - stage_started
+    visual_seconds = (perf_counter() - stage_started) + visual_prime_seconds
     stage_started = perf_counter()
 
     # 3. Luồng 2: Text Search (BM25 - Khớp từ khóa cứng)
@@ -297,14 +359,13 @@ def solve_kis(
     stage_started = perf_counter()
 
     # 4. Luồng 3: Semantic Text Search (Tìm kiếm ngữ nghĩa Vector)
-    semantic_multi = []
-    for q in queries_for_stream(structured_query, "semantic", policy):
-        print(f"[Semantic Search] Query: {console_safe_text(q)}")
-        semantic_multi.append(
-            text_semantic_retriever.search(q, top_k=retrieval_top_k)
-        )
+    semantic_multi = _semantic_multi_search(
+        semantic_queries,
+        text_semantic_retriever,
+        retrieval_top_k,
+    )
     semantic_results = fuse_query_variants(semantic_multi, policy)
-    semantic_seconds = perf_counter() - stage_started
+    semantic_seconds = (perf_counter() - stage_started) + semantic_prime_seconds
     stage_started = perf_counter()
     if ocr_future is not None:
         ocr_hits, resolved = ocr_future.result()
@@ -340,9 +401,15 @@ def solve_kis(
             expanded_bm25 = fuse_query_variants([
                 text_bm25_retriever.search_bm25(q, top_k=depth)
                 for q in queries_for_stream(structured_query, "bm25", policy)], policy)
-            expanded_semantic = fuse_query_variants([
-                text_semantic_retriever.search(q, top_k=depth)
-                for q in queries_for_stream(structured_query, "semantic", policy)], policy)
+            expanded_semantic = fuse_query_variants(
+                _semantic_multi_search(
+                    semantic_queries,
+                    text_semantic_retriever,
+                    depth,
+                    verbose=False,
+                ),
+                policy,
+            )
             if policy.cross_fusion == "rrf":
                 expanded = weighted_rrf({"visual": expanded_visual, "bm25": expanded_bm25,
                                           "semantic": expanded_semantic}, k=policy.rrf_k)

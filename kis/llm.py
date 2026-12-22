@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+import http.client
 import json
 import math
 import os
@@ -9,10 +10,12 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import threading
+import time
 import certifi
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, getproxies, proxy_bypass
 
 from kis.config import QUERY_STRUCTURING_CONFIG
 from kis.paths import KIS_ROOT
@@ -38,6 +41,14 @@ PROVIDER_PRESETS = {
 }
 PROTOCOLS = {"gemini", "openai", "anthropic"}
 RESPONSE_FORMATS = {"auto", "json_object", "json_schema", "text"}
+THINKING_LEVELS = {"default", "off", "minimal", "low", "medium", "high"}
+_GPT_OSS_REASONING_EFFORT = {
+    "off": "low",
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+}
 IDENTITY_FIELDS = {"model", "protocol", "base_url", "api_key", "api_key_env", "headers", "auth_header", "auth_prefix", "extra_body"}
 
 
@@ -58,6 +69,7 @@ class QueryAPIConfig:
     auth_prefix: str = "Bearer "
     headers: dict = field(default_factory=dict, repr=False)
     extra_body: dict = field(default_factory=dict, repr=False)
+    thinking: str = "low"
 
     @property
     def configured(self):
@@ -73,7 +85,8 @@ class QueryAPIConfig:
 
     def public(self):
         return {"provider": self.provider, "protocol": self.protocol, "model": self.model,
-                "base_url": self.base_url, "response_format": self.response_format, "configured": self.configured}
+                "base_url": self.base_url, "response_format": self.response_format,
+                "thinking": self.thinking, "configured": self.configured}
 
 
 def _merge_settings(data, layer):
@@ -114,6 +127,10 @@ def _resolve_settings(data, env, lookup_key=True):
     token_parameter = data.get("token_parameter", "max_tokens")
     if token_parameter not in {"max_tokens", "max_completion_tokens"}:
         raise ValueError("token_parameter must be max_tokens or max_completion_tokens")
+    raw_thinking = data.get("thinking")
+    thinking = "low" if raw_thinking is None else str(raw_thinking).strip().lower()
+    if thinking not in THINKING_LEVELS:
+        raise ValueError("thinking must be default, off, minimal, low, medium or high")
     headers, extra_body = data.get("headers", {}), data.get("extra_body", {})
     if not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):
         raise ValueError("API headers must be a string-to-string object")
@@ -123,7 +140,7 @@ def _resolve_settings(data, env, lookup_key=True):
                           response_format, timeout, max_tokens, temperature, token_parameter,
                           str(data.get("auth_header", "api-key" if provider == "azure" else "x-api-key" if protocol == "anthropic" else "Authorization")),
                           str(data.get("auth_prefix", "" if protocol == "anthropic" or provider == "azure" else "Bearer ")),
-                          dict(headers), dict(extra_body))
+                          dict(headers), dict(extra_body), thinking=thinking)
 
 
 def load_query_api_config(overrides=None, environ=None, settings_path=None):
@@ -138,7 +155,8 @@ def load_query_api_config(overrides=None, environ=None, settings_path=None):
         data = _merge_settings(data, local)
     names = {"provider": "PROVIDER", "protocol": "PROTOCOL", "model": "MODEL", "base_url": "BASE_URL",
              "api_key": "API_KEY", "api_key_env": "API_KEY_ENV", "response_format": "RESPONSE_FORMAT",
-             "timeout_seconds": "TIMEOUT_SECONDS", "max_tokens": "MAX_TOKENS", "token_parameter": "TOKEN_PARAMETER"}
+             "timeout_seconds": "TIMEOUT_SECONDS", "max_tokens": "MAX_TOKENS", "token_parameter": "TOKEN_PARAMETER",
+             "thinking": "THINKING"}
     data = _merge_settings(data, {key: env[f"KIS_LLM_{suffix}"] for key, suffix in names.items() if f"KIS_LLM_{suffix}" in env})
     config = _resolve_settings(data, env)
     if not overrides:
@@ -226,52 +244,79 @@ def _api_ssl_context():
         raise RuntimeError("Cannot load API CA certificates; check SSL_CERT_FILE or the certifi installation") from None
 
 
+def _proxy_applies(parts):
+    proxies = getproxies()
+    if not (proxies.get(parts.scheme) or proxies.get("all")):
+        return False
+    return not proxy_bypass(parts.netloc)
+
+
+_IDLE_REUSE_SECONDS = 30
+
+
 class HTTPQueryStructurer:
     def __init__(self, config, system_instruction, schema, opener=None, example=None):
         config.require_ready()
         self.config, self.model = config, config.model
         self.system_instruction, self.schema = system_instruction, schema
         self.example = example
-        self.opener = opener or build_opener(_NoRedirect(), HTTPSHandler(context=_api_ssl_context()))
+        self._custom_opener = opener is not None
+        self._conn = None
+        self._conn_last_used: float = 0.0
+        self._conn_lock = threading.Lock()
+        if opener is not None:
+            self._ssl_context = None
+            self._default_opener = None
+            self.opener = opener
+        else:
+            self._ssl_context = _api_ssl_context()
+            self._default_opener = build_opener(_NoRedirect(), HTTPSHandler(context=self._ssl_context))
+            self.opener = self._default_opener
 
-    def _post(self, suffix, payload):
+    def close(self):
+        with self._conn_lock:
+            self._close_conn_locked()
+
+    def _close_conn_locked(self):
+        try:
+            if self._conn is not None:
+                self._conn.close()
+        finally:
+            self._conn = None
+            self._conn_last_used = 0.0
+
+    def _raise_http_error(self, status, raw_detail):
         config = self.config
-        parts = urlsplit(config.base_url)
-        path = parts.path.rstrip("/")
-        if not path.endswith(suffix):
-            path += suffix
-        url = urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
-        headers = {"Content-Type": "application/json", "Accept": "application/json",
-                   "User-Agent": "KIS-Framefinder/1.0", **config.headers}
-        if config.protocol == "anthropic":
-            headers.setdefault("anthropic-version", "2023-06-01")
-        if config.api_key:
-            headers[config.auth_header] = config.auth_prefix + config.api_key
-        request = Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+        detail = raw_detail.decode("utf-8", errors="replace")
+        code, failed_generation = None, None
+        try:
+            error = json.loads(detail).get("error", detail)
+            detail = str(error.get("message") or error) if isinstance(error, dict) else str(error)
+            if isinstance(error, dict):
+                code = error.get("code") if isinstance(error.get("code"), str) else None
+                failed_generation = error.get("failed_generation")
+                if failed_generation is not None and not isinstance(failed_generation, str):
+                    failed_generation = json.dumps(failed_generation, ensure_ascii=False)
+        except (ValueError, AttributeError):
+            detail = "Request rejected by provider"
+        for secret in (config.api_key, *config.headers.values()):
+            if secret:
+                detail = detail.replace(secret, "[redacted]")
+                if failed_generation:
+                    failed_generation = failed_generation.replace(secret, "[redacted]")
+        raise QueryAPIError(config.provider, status, detail[:500], code=code,
+                            failed_generation=failed_generation[:4096] if failed_generation else None) from None
+
+    def _post_urllib(self, url, headers, body_bytes):
+        config = self.config
+        request = Request(url, data=body_bytes, headers=headers, method="POST")
         try:
             with self.opener.open(request, timeout=config.timeout_seconds) as response:
-                data = response.read(2 * 1024 * 1024)
+                return response.read(2 * 1024 * 1024)
         except HTTPError as exc:
             with exc:
-                detail = exc.read(65536).decode("utf-8", errors="replace")
-            code, failed_generation = None, None
-            try:
-                error = json.loads(detail).get("error", detail)
-                detail = str(error.get("message") or error) if isinstance(error, dict) else str(error)
-                if isinstance(error, dict):
-                    code = error.get("code") if isinstance(error.get("code"), str) else None
-                    failed_generation = error.get("failed_generation")
-                    if failed_generation is not None and not isinstance(failed_generation, str):
-                        failed_generation = json.dumps(failed_generation, ensure_ascii=False)
-            except (ValueError, AttributeError):
-                detail = "Request rejected by provider"
-            for secret in (config.api_key, *config.headers.values()):
-                if secret:
-                    detail = detail.replace(secret, "[redacted]")
-                    if failed_generation:
-                        failed_generation = failed_generation.replace(secret, "[redacted]")
-            raise QueryAPIError(config.provider, exc.code, detail[:500], code=code,
-                                failed_generation=failed_generation[:4096] if failed_generation else None) from None
+                raw_detail = exc.read(65536)
+            self._raise_http_error(exc.code, raw_detail)
         except URLError as exc:
             if isinstance(exc.reason, ssl.SSLError):
                 raise RuntimeError(f"Cannot verify {config.provider} HTTPS certificate; check SSL_CERT_FILE and your network's CA certificates") from None
@@ -286,6 +331,84 @@ class HTTPQueryStructurer:
             raise RuntimeError(f"{config.provider} API connection timed out; check network and timeout_seconds") from None
         except OSError:
             raise RuntimeError(f"Cannot reach {config.provider} API; check base URL, network and timeout") from None
+
+    def _post_persistent(self, parts, path, headers, body_bytes):
+        config = self.config
+        target = path if not parts.query else f"{path}?{parts.query}"
+        with self._conn_lock:
+            for attempt in range(2):
+                if self._conn is not None and time.monotonic() - self._conn_last_used > _IDLE_REUSE_SECONDS:
+                    # NAT/VPN silently drops idle sockets which would otherwise block for timeout_seconds.
+                    self._close_conn_locked()
+                reused = self._conn is not None and self._conn.sock is not None
+                if not reused:
+                    self._close_conn_locked()
+                    port = parts.port or (443 if parts.scheme == "https" else 80)
+                    if parts.scheme == "https":
+                        self._conn = http.client.HTTPSConnection(
+                            parts.hostname, port=port,
+                            timeout=config.timeout_seconds,
+                            context=self._ssl_context,
+                        )
+                    else:
+                        self._conn = http.client.HTTPConnection(
+                            parts.hostname, port=port,
+                            timeout=config.timeout_seconds,
+                        )
+                conn = self._conn
+                try:
+                    conn.request("POST", target, body=body_bytes, headers=headers)
+                    response = conn.getresponse()
+                    status = response.status
+                    if not (200 <= status < 300):
+                        raw_detail = response.read(65536)
+                        if response.will_close or not response.isclosed():
+                            self._close_conn_locked()
+                        else:
+                            self._conn_last_used = time.monotonic()
+                        self._raise_http_error(status, raw_detail)
+                    data = response.read(2 * 1024 * 1024)
+                    if response.will_close or not response.isclosed():
+                        self._close_conn_locked()
+                    else:
+                        self._conn_last_used = time.monotonic()
+                    return data
+                except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ssl.SSLEOFError):
+                    self._close_conn_locked()
+                    if reused and attempt == 0:
+                        continue
+                    raise RuntimeError(f"Cannot reach {config.provider} API; check base URL, network and timeout") from None
+                except ssl.SSLError:
+                    self._close_conn_locked()
+                    raise RuntimeError(f"Cannot verify {config.provider} HTTPS certificate; check SSL_CERT_FILE and your network's CA certificates") from None
+                except socket.gaierror:
+                    self._close_conn_locked()
+                    raise RuntimeError(f"Cannot resolve {config.provider} API hostname; check base URL and DNS") from None
+                except TimeoutError:
+                    self._close_conn_locked()
+                    raise RuntimeError(f"{config.provider} API connection timed out; check network and timeout_seconds") from None
+                except (OSError, http.client.HTTPException):
+                    self._close_conn_locked()
+                    raise RuntimeError(f"Cannot reach {config.provider} API; check base URL, network and timeout") from None
+
+    def _post(self, suffix, payload):
+        config = self.config
+        parts = urlsplit(config.base_url)
+        path = parts.path.rstrip("/")
+        if not path.endswith(suffix):
+            path += suffix
+        url = urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "User-Agent": "KIS-Framefinder/1.0", **config.headers}
+        if config.protocol == "anthropic":
+            headers.setdefault("anthropic-version", "2023-06-01")
+        if config.api_key:
+            headers[config.auth_header] = config.auth_prefix + config.api_key
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if self._custom_opener or self.opener is not self._default_opener or _proxy_applies(parts):
+            data = self._post_urllib(url, headers, body_bytes)
+        else:
+            data = self._post_persistent(parts, path, headers, body_bytes)
         try:
             result = json.loads(data)
         except (ValueError, UnicodeError):
@@ -363,6 +486,10 @@ class HTTPQueryStructurer:
             }, ensure_ascii=False)
         payload.update(messages=[{"role": "system", "content": instruction}, {"role": "user", "content": prompt}])
         payload[config.token_parameter] = config.max_tokens
+        if "gpt-oss" in config.model.lower() and "reasoning_effort" not in payload:
+            effort = _GPT_OSS_REASONING_EFFORT.get(config.thinking)
+            if effort is not None:
+                payload["reasoning_effort"] = effort
         if strict:
             payload["response_format"] = {"type": "json_schema", "json_schema": {"name": "video_search_query", "strict": True, "schema": schema}}
         elif config.response_format != "text":

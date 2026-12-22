@@ -4,6 +4,7 @@ Errors are explicit: a lost tunnel never silently switches corpus or image sourc
 """
 
 from contextlib import contextmanager
+import http.client
 from io import BytesIO
 import json
 import math
@@ -11,9 +12,8 @@ import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
+import zlib
 
 from kis.paths import KIS_ROOT, VIDEO_ID_PATTERN
 from kis.result_pool import WEB_RESULT_LIMIT
@@ -37,11 +37,6 @@ def runtime_signature(config):
     return result
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 class RemoteWorker:
     source_name = "school_worker"
     MAX_RESPONSE = 24 * 1024 * 1024
@@ -56,7 +51,6 @@ class RemoteWorker:
             raise ValueError("Worker requires a private authentication token")
         self.url, self._token, self.groups = url.rstrip("/"), token, tuple(groups)
         self.timeout = timeout
-        self._opener = build_opener(ProxyHandler({}), NoRedirect())
         self.info = None
         self.captions = {}
         self._state = threading.local()
@@ -70,26 +64,138 @@ class RemoteWorker:
     def transport_failed(self, value):
         self._state.failed = value
 
-    def request(self, route, payload=None, *, image=False):
-        data = json.dumps(payload, allow_nan=False).encode() if payload is not None else None
-        request = Request(self.url + route, data=data, headers={
-            "Authorization": "Bearer " + self._token, "Content-Type": "application/json"})
+    def _open_connection(self, host, port, timeout):
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _close_connection(self):
+        conn = getattr(self._state, "conn", None)
+        self._state.conn = None
+        self._state.conn_target = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self):
+        self._close_connection()
+
+    def _get_connection(self):
+        parts = urlsplit(self.url)
+        target = (parts.hostname, parts.port)
+        conn = getattr(self._state, "conn", None)
+        reused = False
+        if conn is not None:
+            if getattr(self._state, "conn_target", None) != target or conn.sock is None:
+                self._close_connection()
+                conn = None
+            else:
+                reused = True
+        if conn is None:
+            conn = self._open_connection(target[0], target[1], self.timeout)
+            self._state.conn = conn
+            self._state.conn_target = target
+        else:
+            conn.timeout = self.timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(self.timeout)
+        return conn, reused
+
+    def _read_body(self, response, *, expect_gzip=False):
+        encoding = (response.getheader("Content-Encoding") or "").strip().lower()
+        if encoding in ("", "identity"):
+            body = response.read(self.MAX_RESPONSE + 1)
+            if len(body) > self.MAX_RESPONSE:
+                self._close_connection()
+                raise RuntimeError("School worker response exceeds the bounded payload")
+            return body
+        if encoding != "gzip" or not expect_gzip:
+            self._close_connection()
+            raise RuntimeError("Invalid school worker response type")
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        limit = self.MAX_RESPONSE
+        raw_limit = limit + 65536
+        chunks = []
+        total = 0
+        raw_total = 0
         try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                body = response.read(self.MAX_RESPONSE + 1)
-                mime = response.headers.get_content_type()
-        except HTTPError as exc:
-            code = exc.code
-            exc.close()
-            if image and code == 404:
-                raise FileNotFoundError("Image absent from school dataset") from None
-            self.transport_failed = True
-            raise RuntimeError(f"School worker rejected request (HTTP {code}); no fallback applied") from None
-        except (URLError, OSError, TimeoutError):
+            while True:
+                remaining = limit + 1 - total
+                if remaining <= 0:
+                    self._close_connection()
+                    raise RuntimeError("School worker response exceeds the bounded payload")
+                if decompressor.unconsumed_tail:
+                    piece = decompressor.decompress(decompressor.unconsumed_tail, remaining)
+                else:
+                    raw = response.read(65536)
+                    if not raw:
+                        break
+                    raw_total += len(raw)
+                    if raw_total > raw_limit:
+                        self._close_connection()
+                        raise RuntimeError("School worker response exceeds the bounded payload")
+                    piece = decompressor.decompress(raw, remaining)
+                if piece:
+                    total += len(piece)
+                    if total > limit:
+                        self._close_connection()
+                        raise RuntimeError("School worker response exceeds the bounded payload")
+                    chunks.append(piece)
+            tail = decompressor.flush()
+            if tail:
+                total += len(tail)
+                if total > limit:
+                    self._close_connection()
+                    raise RuntimeError("School worker response exceeds the bounded payload")
+                chunks.append(tail)
+            if not decompressor.eof:
+                raise zlib.error("Truncated gzip stream")
+        except zlib.error:
+            self._close_connection()
             self.transport_failed = True
             raise RuntimeError("School worker unavailable; check VPN, SSH tunnel and worker") from None
-        if len(body) > self.MAX_RESPONSE:
-            raise RuntimeError("School worker response exceeds the bounded payload")
+        return b"".join(chunks)
+
+    def request(self, route, payload=None, *, image=False):
+        data = json.dumps(payload, allow_nan=False).encode() if payload is not None else None
+        method = "POST" if data is not None else "GET"
+        headers = {
+            "Authorization": "Bearer " + self._token,
+            "Content-Type": "application/json",
+        }
+        if not image:
+            headers["Accept-Encoding"] = "gzip"
+        for attempt in range(2):
+            reused = False
+            try:
+                conn, reused = self._get_connection()
+                conn.request(method, route, body=data, headers=headers)
+                response = conn.getresponse()
+                status = response.status
+                mime = response.headers.get_content_type()
+                if not 200 <= status < 300:
+                    self._close_connection()
+                    body = None
+                    break
+                body = self._read_body(response, expect_gzip=not image)
+                if response.will_close:
+                    self._close_connection()
+                break
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                self._close_connection()
+                if reused and attempt == 0:
+                    continue
+                self.transport_failed = True
+                raise RuntimeError("School worker unavailable; check VPN, SSH tunnel and worker") from None
+            except (http.client.HTTPException, OSError, TimeoutError):
+                self._close_connection()
+                self.transport_failed = True
+                raise RuntimeError("School worker unavailable; check VPN, SSH tunnel and worker") from None
+        if not 200 <= status < 300:
+            if image and status == 404:
+                raise FileNotFoundError("Image absent from school dataset")
+            self.transport_failed = True
+            raise RuntimeError(f"School worker rejected request (HTTP {status}); no fallback applied")
         if image:
             if mime not in {"image/jpeg", "image/png"} or not body:
                 raise RuntimeError("Invalid school image response")
@@ -192,18 +298,47 @@ class RemoteWorker:
         import numpy as np
         return np.asarray(self.request("/encode-text", {"text": text})["vector"], dtype=np.float32)
 
-    def encode_images(self, images):
+    def _encode_query_images(self, images):
         import base64
-        import numpy as np
         if not 1 <= len(images) <= 6:
             raise ValueError("Video sample budget exceeded")
-        self.transport_failed = False
         encoded = []
         for image in images:
-            with BytesIO() as buffer:
-                image.save(buffer, format="PNG")  # Lossless, no query pixel changes.
-                encoded.append(base64.b64encode(buffer.getvalue()).decode("ascii"))
+            rgb = image.convert("RGB") if getattr(image, "mode", "RGB") != "RGB" else image
+            try:
+                with BytesIO() as buffer:
+                    # JPEG Q90 cuts upload size ~10-15x over PNG with negligible SigLIP cosine drift.
+                    rgb.save(buffer, format="JPEG", quality=90, optimize=True)
+                    encoded.append(base64.b64encode(buffer.getvalue()).decode("ascii"))
+            finally:
+                if rgb is not image:
+                    rgb.close()
+        return encoded
+
+    def encode_images(self, images):
+        import numpy as np
+        encoded = self._encode_query_images(images)
+        self.transport_failed = False
         return np.asarray(self.request("/encode-images", {"images": encoded})["vectors"], dtype=np.float32)
+
+    def video_search(self, images, top_k=100):
+        import numpy as np
+        encoded = self._encode_query_images(images)
+        self.transport_failed = False
+        try:
+            result = self.request("/video-search", {"images": encoded, "top_k": top_k})
+            return (self.validate_candidates(result["results"]),
+                    np.asarray(result["vector"], dtype=np.float32))
+        except RuntimeError as exc:
+            # Backward-compatible fallback for older school workers without /video-search.
+            if "HTTP 404" not in str(exc):
+                raise
+            self.transport_failed = False
+            vectors = np.asarray(self.request("/encode-images", {"images": encoded})["vectors"], dtype=np.float32)
+            norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+            pooled = (vectors / norms).mean(axis=0)
+            combined = (pooled / np.linalg.norm(pooled)).astype(np.float32, copy=False)
+            return self.search(combined, top_k=top_k), combined
 
     def search(self, vector, top_k=100):
         result = self.request("/visual-search", {"vector": vector.tolist(), "top_k": top_k})
