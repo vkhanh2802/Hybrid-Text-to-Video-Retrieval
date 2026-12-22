@@ -1,153 +1,118 @@
 # KIS Framefinder
 
-Hệ thống **Known-Item Search (KIS)**: tìm keyframe trong video bằng mô tả tiếng
-Việt/tiếng Anh, xem các frame liên quan và chọn kết quả để nộp lên DRES.
+[![tests](https://github.com/vkhanh2802/KISBranche/actions/workflows/tests.yml/badge.svg)](https://github.com/vkhanh2802/KISBranche/actions/workflows/tests.yml)
 
-## Nguồn dữ liệu: cuộc thi AIC
+[Tiếng Việt](README.vi.md)
 
-Dự án sử dụng bộ dữ liệu video/keyframe của **cuộc thi AI Challenge (AIC)**.
-Trang thông tin cuộc thi: <https://aichallenge.vn/>. Video được nhận diện bằng
-mã như `L01_V001`; cấu hình hiện tại hỗ trợ các nhóm **L01–L24**.
+Known-item search over video: describe a scene in Vietnamese or English, and the
+system returns the matching keyframes with their video ID and timestamp. It was
+built for the [HCMC AI Challenge (AIC)](https://aichallenge.vn/) and submits
+answers to the DRES evaluation server used in the contest.
 
-- **Dữ liệu nguồn:** video/keyframe và CSV ánh xạ được cung cấp trong bộ dữ liệu
-  cuộc thi. Giữ nguyên mã video, số ảnh, frame ID và timestamp của nguồn.
-- **Dữ liệu dẫn xuất của dự án:** caption, vector SigLIP2, vector/index caption,
-  metadata đối tượng và các kết quả OCR do pipeline xử lý hoặc nhập thêm.
-  Những thành phần này không được mặc định coi là nhãn chuẩn của ban tổ chức.
-- Dataset, video, ảnh, model weights và cấu hình chứa thông tin riêng **không
-  được đưa vào Git**. Người dùng cần tự chuẩn bị dữ liệu theo quyền truy cập và
-  điều khoản của phiên bản cuộc thi tương ứng. Repo không cấp lại quyền phân phối
-  bộ dữ liệu và không chứa đáp án của cuộc thi.
+The configured corpus has **179,945 keyframes from 726 videos**.
 
-## Cấu trúc dự án
+![Search console](docs/images/search-console.png)
 
-```text
-KISBranche/
-├── kis/                    # Backend, planner, truy hồi, ranking, API DRES
-├── web/                    # Giao diện HTML / CSS / JavaScript
-├── config/                 # Model manifest, pipeline và cấu hình mẫu
-├── tools/                  # Chuẩn bị dữ liệu, embedding và tạo index
-│   └── legacy/             # Tiện ích triển khai cũ, không thuộc luồng demo local
-├── scripts/                # Script khởi động
-│   ├── start_kis.ps1
-│   └── legacy/             # Launcher cũ được giữ để tương thích vận hành
-├── docs/                   # Tài liệu cấu trúc dữ liệu và bảo trì
-├── dataset/                # Dữ liệu local, không có trong Git
-├── tests/                  # Kiểm thử local
-├── notebooks/              # Notebook xử lý/thử nghiệm local
-├── benchmarks/             # Định nghĩa phép thử local
-├── benchmark_results/      # Kết quả thử nghiệm local
-├── dist/                   # Gói build/export, không có trong Git
-├── volumes/                # Dữ liệu bền vững của Docker, không có trong Git
-├── docker-compose.yml      # Milvus và các dịch vụ phụ trợ local
-├── requirements.txt
-├── start_kis.ps1            # Điểm vào tương thích, chuyển đến scripts/
-└── start_school.ps1         # Chạy web với worker CPU trường (tự bật worker nếu đang tắt)
+*The real interface with synthetic sample data. AIC frames are not redistributed here.*
+
+## How it works
+
+```mermaid
+flowchart LR
+    Q[Query VI / EN] --> P[LLM planner]
+    P --> V[SigLIP2 image search<br/>Milvus]
+    P --> B[BM25<br/>captions]
+    P --> S[MiniLM<br/>FAISS captions]
+    P -.optional.-> O[OCR text<br/>SQLite FTS5]
+    V --> F[Weighted RRF]
+    B --> F
+    S --> F
+    F --> E[Object evidence]
+    O -.-> E
+    E --> R[Qwen2.5-VL rerank<br/>top 20]
+    R --> W[200 frames<br/>Web UI / DRES]
 ```
 
-Các thư mục dữ liệu, thử nghiệm và build ở trên có thể chỉ xuất hiện trong
-workspace local. Xem [mục lục tài liệu](docs/README.md).
+- **Query planning.** An LLM turns the query into strict JSON: English variants per
+  search channel, entities, and an ordered event list. A second provider can take
+  over when the first fails.
+- **Hybrid retrieval.** Image, keyword, and semantic caption search run separately and
+  are merged with weighted reciprocal rank fusion.
+- **Event sequences.** For "A, then B, then C" queries, dynamic programming finds
+  in-order frames within one video under a time-gap limit.
+- **Video queries.** Short clips are sampled, encoded with SigLIP2, and can be fused
+  with a text description.
+- **Contest workflow.** The web app reads the current DRES task, discards results if the
+  task changes mid-search, and shows the exact JSON before sending.
+- **Split deployment.** Retrieval can run on a remote CPU worker over an SSH tunnel while
+  the web app and GPU reranker stay on a laptop.
 
-## Cấu trúc bộ dữ liệu
+Design details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-Quy ước tổ chức: **thành phần → nhóm → video → file**. Ví dụ:
+## Results
 
-```text
-dataset/
-├── data/L01/L01_V001/001.jpg
-├── mapping/L01/L01_V001/L01_V001.csv
-├── siglip2-features/L01/L01_V001/L01_V001.npy
-├── caption_generator/L01/L01_V001/L01_V001.json
-├── caption_mapping/L01/L01_V001/L01_V001.json
-├── index/L01/L01_V001/L01_V001.index
-├── index/L01/L01_V001/L01_V001.meta.json
-├── objects/L01/L01_V001/001.json
-└── ocr/                    # Gói OCR hoặc artifact/index OCR tùy định dạng nhập
-```
+SigLIP compared with SigLIP2 on 17 labelled Vietnamese queries, full fusion, reranker off:
 
-| Thành phần | Nội dung và vai trò |
-| --- | --- |
-| `data/` | Ảnh keyframe gốc để hiển thị và tạo embedding |
-| `mapping/` | CSV nối số ảnh `n` với frame gốc `frame_idx`, thời gian `pts_time` và `fps` |
-| `siglip2-features/` | Vector ảnh SigLIP2, 768 chiều; mỗi hàng khớp một dòng CSV |
-| `caption_generator/` | Caption/mô tả từng keyframe, dùng cho BM25 và semantic search |
-| `caption_mapping/` | Ánh xạ thứ tự caption/index về video và keyframe |
-| `index/` | FAISS index caption MiniLM 384 chiều và manifest kiểm tra dữ liệu |
-| `objects/` | Metadata đối tượng, bổ sung bằng chứng khi xếp hạng |
-| `ocr/` | Chữ nhận diện từ ảnh; tùy chọn, cần đúng định dạng và index trước khi bật |
+| Visual model | Hit@1 | Hit@5 | Hit@20 | Hit@100 | MRR@100 |
+|---|---:|---:|---:|---:|---:|
+| SigLIP | 2/17 | 4/17 | 8/17 | 12/17 | 0.199 |
+| **SigLIP2-384** | **4/17** | **8/17** | **11/17** | **14/17** | **0.329** |
 
-Một số bản dữ liệu hiện có dùng đường dẫn rút gọn, ví dụ
-`mapping/L01/L01_V001.csv` hoặc `caption_generator/L01/L01_V001.json`.
-Loader hỗ trợ các bố cục này khi mỗi artifact chỉ có **một bản duy nhất**.
-Không cần di chuyển hoặc tạo bản sao dataset để chạy demo.
+This is a small internal test, not a contest score. Method, limits, and experiments
+that did not help are in [docs/EVALUATION.md](docs/EVALUATION.md).
 
-**Số ảnh không phải frame ID:** `001.jpg` tương ứng `n=1`; frame và thời gian
-nộp bài phải đọc từ CSV gốc. Không đổi tên ảnh, suy timestamp từ tên file hay
-trộn vector của model khác vào cùng index.
+## Tech stack
 
-Chi tiết định danh và kiểm tra tính nhất quán:
-[Cấu trúc dữ liệu AIC](docs/data/DATASET.md).
+Python 3.11, PyTorch, OpenCLIP, Transformers, Milvus, FAISS, SQLite FTS5, FastAPI,
+plain HTML/CSS/JavaScript, Docker Compose, GitHub Actions.
 
-## Pipeline tìm kiếm
+## Quick start
 
-```text
-Query VI/EN → LLM planner → query variants + entities
-                              ↓
-             SigLIP2 ảnh · BM25 caption · MiniLM caption
-                              ↓
-                Weighted RRF → object evidence
-                              ↓
-                  200 frame khác nhau → Web / DRES
-```
-
-- Visual model: `timm/ViT-B-16-SigLIP2-384`, cấu hình ở `config/models.json`.
-- Launcher mặc định dùng Gemini; có thể chọn Groq bằng `-Provider groq`.
-  OpenCode fallback là tùy chọn qua `config/planner-fallback.local.json`, theo
-  mẫu `config/planner-fallback.example.json`; cần CLI và model đã kết nối.
-- OCR là nhánh tùy chọn, **tắt trong cấu hình pipeline mặc định**.
-- Có thể tắt Qwen VLM bằng `KIS_DISABLE_VLM=1`; hệ thống vẫn truy hồi 200 frame,
-  chỉ bỏ bước chấm lại ảnh. Điểm truy hồi không xác minh toàn bộ chuỗi hành động.
-- Giao diện hỗ trợ tìm frame tương tự và xem trước dữ liệu nộp DRES.
-
-## Cài đặt và chạy local
-
-Cần Python tương thích với các phiên bản trong `requirements.txt`, PowerShell
-cho launcher Windows và Docker Compose để chạy Milvus. Cài dependency trong môi
-trường riêng; bản PyTorch/CUDA cần phù hợp với máy nếu dùng GPU.
+You need Python 3.11, Docker, and FFmpeg (for video queries). The dataset, vectors, and
+model weights are not included; see the [data layout](docs/data/DATASET.md) (Vietnamese).
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+pip install -e ".[test]"
 ```
 
-1. Chuẩn bị ảnh, mapping, vector và caption/index trong `dataset/`.
-2. Cấu hình API key qua biến môi trường `GEMINI_API_KEY` hoặc `GROQ_API_KEY`.
-   Launcher cũng có thể hỏi key với ký tự được ẩn. Không ghi key vào mã nguồn;
-   `.env.example` chỉ là mẫu, ứng dụng không tự đọc file `.env`.
-3. Khởi động dịch vụ và tạo collection **lần đầu**, sau khi đã có vector:
+Run the tests. They need no dataset, GPU, or API key:
+
+```powershell
+python -m unittest discover -s tests -t .
+```
+
+With the data in `dataset/`, build the vector collection once:
 
 ```powershell
 docker compose up -d
 python -m tools.build_milvus build
 ```
 
-4. Chạy web, không dùng VLM chấm ảnh:
+Start the web app. The launcher asks for `GEMINI_API_KEY` if it is not set; use
+`-Provider groq` for Groq:
 
 ```powershell
-$env:KIS_DISABLE_VLM = "1"
+$env:KIS_DISABLE_VLM = "1"   # optional: skip the GPU reranker
 .\scripts\start_kis.ps1 -Python ".\.venv\Scripts\python.exe"
 ```
 
-Dùng Groq thay Gemini:
+Open <http://127.0.0.1:8000/?mode=manual> to search without DRES.
 
-```powershell
-.\scripts\start_kis.ps1 -Python ".\.venv\Scripts\python.exe" -Provider groq
-```
+## Repository layout
 
-Không cần tạo lại collection sau mỗi lần mở web. Đảm bảo không đặt cấu hình
-worker từ môi trường cũ khi muốn dùng backend local; xem
-[ghi chú bảo trì](docs/maintenance/REPOSITORY.md).
+| Path | Contents |
+|---|---|
+| `kis/` | Planner, retrieval, fusion, reranking, web API, DRES client |
+| `web/` | Browser interface, no build step |
+| `tools/` | Embedding, captioning, OCR, and index building |
+| `config/` | Pinned model revisions and pipeline settings |
+| `tests/` | Unit and interface tests |
+| `scripts/` | Windows launchers |
+| `docs/` | Architecture, evaluation, and data format |
 
-- Đề DRES: <http://127.0.0.1:8000/>
-- Tự nhập query, không nộp DRES: <http://127.0.0.1:8000/?mode=manual>
+## Data
+
+Videos and keyframes belong to the AIC organisers and are not distributed with this
+repository. Captions, vectors, and OCR text are model output, not official labels.

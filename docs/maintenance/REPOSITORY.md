@@ -8,6 +8,7 @@
 | `web/` | Frontend không có build step |
 | `config/` | Manifest dùng chung và các file local gitignored |
 | `tools/` | CLI chuẩn bị dataset, caption, embedding và Milvus |
+| `tests/` | Kiểm thử chạy được từ bản clone sạch, dùng trong CI |
 | `scripts/` | Khởi động ứng dụng |
 | `tools/legacy/`, `scripts/legacy/` | Công cụ triển khai cũ, tách khỏi demo local |
 | `docs/data/` | Tài liệu dữ liệu |
